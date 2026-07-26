@@ -749,11 +749,12 @@ public partial class MainViewModel : ObservableObject
         //   开：确保 mic 在采 + 监听链启动（VB-Cable 停了就自驱动混音引擎）
         //   关：若 VB-Cable 没在跑，释放为监听单独拉起的 mic + 清波形
         if (_settingsLoading) return;
-        // ★ Task.Run：EnsureMonitorRunning -> EnsureStarted -> lock(_sync) + 慢 COM，不能 UI 线程同步调
+        // 监听恢复与管线启停必须通过 PipelineManager 的同一生命周期 gate，
+        // 防止启动时并发创建两条 MicCapturer。异步 fire-and-forget 不阻塞 UI。
         if (value)
-            _ = Task.Run(() => _pipeline.EnsureMonitorRunning(SelectedMic?.Id ?? ""));
+            _ = _pipeline.EnsureMonitorRunningAsync(SelectedMic?.Id ?? "");
         else
-            _ = Task.Run(() => _pipeline.StopMonitorStandalone());
+            _ = _pipeline.StopMonitorStandaloneAsync();
     }
 
     partial void OnMonitorAppChanged(bool value)
@@ -1137,7 +1138,7 @@ public partial class MainViewModel : ObservableObject
         //   (MMDeviceEnumerator + WasapiOut 构造)，不能在 UI 线程同步调——否则如果后台线程恰好
         //   持着 _sync 做 WasapiOut 初始化，UI 线程等 _sync 就会立即卡死（这是切麦立即卡死的真正根因）。
         else if (!IsRunning && !_isMicPassthroughActive && MonitorEnabled && value != null)
-            _ = Task.Run(() => _pipeline.EnsureMonitorRunning(value.Id));
+            _ = _pipeline.EnsureMonitorRunningAsync(value.Id);
     }
 
     /// <summary>麦克风下拉菜单打开：临时监听全部麦克风，便于用音量条辨认设备。</summary>

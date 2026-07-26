@@ -33,7 +33,7 @@ public class PipelineManager : IDisposable
 
     // ★ 串行化 StartAsync/StopAsync，防止运行中快速切换音源/麦克风时
     // 两次 Start 重叠创建出两个 Writer / 竞态。
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly AudioLifecycleGate _gate = new();
 
     /// <summary>
     /// 应用音频捕获彻底失败时触发（LoopbackCapturer 重试耗尽）。
@@ -485,46 +485,53 @@ public class PipelineManager : IDisposable
     /// 不重启 VB-Cable（保持完全停止状态，不往 CABLE 发声）。
     /// micId 为空则不拉 mic（用户没选麦克风时只是空监听）。
     /// </summary>
-    public void EnsureMonitorRunning(string micId)
+    public async Task EnsureMonitorRunningAsync(string micId)
     {
-        // 监听没开就不做（setter 已处理停止）
-        if (!_mixer.MonitorEnabled) return;
-
-        // VB-Cable 在跑时监听走原路径（_monitorBuffer），无需自驱动，直接确保监听链在跑即可
-        if (_mixer.VbCableActive)
+        await _gate.WaitAsync();
+        try
         {
+            // 监听没开就不做（setter 已处理停止）
+            if (!_mixer.MonitorEnabled) return;
+
+            // VB-Cable 在跑时监听走原路径（_monitorBuffer），无需自驱动，直接确保监听链在跑即可。
+            if (_mixer.VbCableActive)
+            {
+                _monitor ??= new MonitorOutput(_mixer);
+                _monitor.TargetDeviceId = _monitorDeviceId;
+                var mon1 = _monitor;
+                if (mon1 != null) _ = Task.Run(() => mon1.EnsureStarted());
+                return;
+            }
+
+            // 必须在持有与 StartAsync 相同的 gate 后重新检查。
+            // 否则监听恢复可在 StartAsync 计算 reuseMic=false 后插入一条 MicCapturer，
+            // 随后又被 StartAsync 创建的第二条覆盖，两条回调会同时写入 AEC/麦克风 FIFO。
+            bool micAlive = _micCapture != null && _micCapture.IsAlive
+                            && string.Equals(_micCapture.CurrentDeviceId, micId, StringComparison.Ordinal);
+            if (!micAlive && !string.IsNullOrEmpty(micId))
+            {
+                var oldMic = _micCapture;
+                _micCapture = null;
+                if (oldMic != null)
+                    _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
+                _mixer.ResetMicProcessing();
+                _micCapture = new MicCapturer();
+                _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
+                _micCapture.Start(micId);
+            }
+            _aecReferences.SetEnabled(_micCapture != null);
+            if (!string.IsNullOrEmpty(micId))
+                PeakMonitor.SetRunningMic(micId);
+
             _monitor ??= new MonitorOutput(_mixer);
             _monitor.TargetDeviceId = _monitorDeviceId;
-            var mon1 = _monitor;
-            if (mon1 != null) _ = Task.Run(() => mon1.EnsureStarted()); // ★ fire-and-forget
-            return;
+            var mon2 = _monitor;
+            if (mon2 != null) _ = Task.Run(() => mon2.EnsureStarted());
         }
-
-        // VB-Cable 停了：确保 mic 在采（喂 GenerateMonitorStandalone）
-        bool micAlive = _micCapture != null && _micCapture.IsAlive
-                        && string.Equals(_micCapture.CurrentDeviceId, micId, StringComparison.Ordinal);
-        if (!micAlive && !string.IsNullOrEmpty(micId))
+        finally
         {
-            // ★ fire-and-forget 旧 mic Dispose
-            var oldMic = _micCapture;
-            _micCapture = null;
-            if (oldMic != null)
-                _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
-            _mixer.ResetMicProcessing();
-            _micCapture = new MicCapturer();
-            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
-            _micCapture.Start(micId);
+            _gate.Release();
         }
-        _aecReferences.SetEnabled(_micCapture != null); // 有麦克风就保持参考运行，AEC 后台持续适应
-        // ★ 不论新建还是复用，只要 standalone 监听占用了麦克风，就告知 PeakMonitor
-        //   （其 meter 已被唤醒），避免 PeakMonitor 再开一条静默监听抢同一设备。
-        if (!string.IsNullOrEmpty(micId))
-            PeakMonitor.SetRunningMic(micId);
-
-        _monitor ??= new MonitorOutput(_mixer);
-        _monitor.TargetDeviceId = _monitorDeviceId;
-        var mon2 = _monitor;
-        if (mon2 != null) _ = Task.Run(() => mon2.EnsureStarted()); // ★ fire-and-forget
     }
 
     /// <summary>
@@ -532,20 +539,26 @@ public class PipelineManager : IDisposable
     /// 释放为监听单独拉起的 MicCapturer，回到彻底空闲，并清波形。
     /// 仅在 VB-Cable 未运行时有意义（运行中关监听只停监听输出链，由 MonitorEnabled setter 处理）。
     /// </summary>
-    public void StopMonitorStandalone()
+    public async Task StopMonitorStandaloneAsync()
     {
-        if (_mixer.VbCableActive) return; // VB-Cable 在跑，mic 归主路径管，别动
-        _ = Task.Run(() => _monitor?.Stop()); // ★ fire-and-forget：Stop 内有 lock(_sync) + 慢 COM
-        // ★ fire-and-forget mic Dispose（同 StartAsync/StopAsync）
-        var oldMic = _micCapture;
-        _micCapture = null;
-        if (oldMic != null)
-            _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
-        // ★ 释放麦克风占用，PeakMonitor 可恢复对选中麦克风的静默监听测电平
-        PeakMonitor.SetRunningMic(null);
-        _aecReferences.SetEnabled(false);
-        WaveformAnalyzer.Clear();
-        SpectrumAnalyzer.Clear();
+        await _gate.WaitAsync();
+        try
+        {
+            if (_mixer.VbCableActive) return; // VB-Cable 在跑，mic 归主路径管，别动
+            _ = Task.Run(() => _monitor?.Stop()); // ★ fire-and-forget：Stop 内有 lock(_sync) + 慢 COM
+            var oldMic = _micCapture;
+            _micCapture = null;
+            if (oldMic != null)
+                _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
+            PeakMonitor.SetRunningMic(null);
+            _aecReferences.SetEnabled(false);
+            WaveformAnalyzer.Clear();
+            SpectrumAnalyzer.Clear();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
