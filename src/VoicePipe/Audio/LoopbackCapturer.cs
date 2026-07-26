@@ -5,13 +5,54 @@ using NAudio.Wave;
 
 namespace VoicePipe.Audio;
 
+/// <summary>Windows Process Loopback 包含或排除目标进程树的捕获模式。</summary>
+public enum ProcessLoopbackCaptureMode
+{
+    IncludeTargetProcessTree = 0,
+    ExcludeTargetProcessTree = 1
+}
+
+/// <summary>一包 WASAPI Process Loopback 数据及其原生时序状态。</summary>
+public readonly record struct LoopbackCapturePacket(
+    float[] Samples,
+    int Count,
+    ulong DevicePosition,
+    ulong QpcPosition100Ns,
+    bool IsSilent,
+    bool HasDiscontinuity,
+    bool HasTimestampError)
+{
+    public bool TimestampReliable => !HasTimestampError && QpcPosition100Ns != 0;
+}
+
+/// <summary>为异步捕获启动提供无锁单占位，防止同一目标被并发启动两次。</summary>
+internal sealed class CaptureStartGate
+{
+    private int _claimed;
+    internal bool TryClaim() => Interlocked.CompareExchange(ref _claimed, 1, 0) == 0;
+    internal void Release() => Volatile.Write(ref _claimed, 0);
+}
+
+/// <summary>跟踪真正连续的捕获失败；成功 Start 不清零，只有交付 packet 才表示恢复。</summary>
+internal sealed class CaptureRetryTracker
+{
+    private readonly int _maxRetries;
+    private int _consecutiveFailures;
+
+    internal CaptureRetryTracker(int maxRetries) => _maxRetries = maxRetries;
+    internal int ConsecutiveFailures => Volatile.Read(ref _consecutiveFailures);
+    internal bool CanRetry => ConsecutiveFailures < _maxRetries;
+    internal int RecordFailure() => Interlocked.Increment(ref _consecutiveFailures);
+    internal void RecordPacketDelivered() => Volatile.Write(ref _consecutiveFailures, 0);
+}
+
 /// <summary>
 /// 使用 WASAPI Per-Process Loopback 实现真正的进程级音频隔离捕获。
 ///
 /// 实现原理：
 /// 1. 通过 Windows 10 Build 19041+ 的 AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
 ///    激活 IAudioClient，获取特定 PID 的音频流。
-/// 2. 完全不捕获其他进程（包括游戏本身）的音频 → 零回声。
+/// 2. Include 模式只捕获目标进程树；Exclude 模式捕获目标进程树之外的系统 render 流。
 /// 3. 原始扬声器输出不受影响。
 ///
 /// 容错机制：
@@ -26,12 +67,19 @@ public class LoopbackCapturer : IDisposable
     private CancellationTokenSource? _cts;
     private bool _disposed;
 
+    public ProcessLoopbackCaptureMode CaptureMode { get; }
+
+    public LoopbackCapturer(ProcessLoopbackCaptureMode captureMode = ProcessLoopbackCaptureMode.IncludeTargetProcessTree)
+    {
+        CaptureMode = captureMode;
+    }
+
     // 重试配置
     private const int MaxRetries = 10;
     private const int MaxBackoffSeconds = 5;
 
-    // 重试计数器，CaptureLoop 成功后由外层重置
-    private volatile int _consecutiveFailures;
+    // 连续失败计数只在成功交付音频 packet 后清零；仅仅 AudioClient.Start 成功不算恢复。
+    private readonly CaptureRetryTracker _retryTracker = new(MaxRetries);
 
     // ★ 暂停标志：非活跃 PID 的 capturer 设为 true，
     // 捕获循环仍排空 WASAPI 缓冲（防止缓冲满报错），但跳过内存拷贝和事件触发，
@@ -43,7 +91,7 @@ public class LoopbackCapturer : IDisposable
         set => _paused = value;
     }
 
-    public event EventHandler<(float[] Samples, int Count)>? SamplesAvailable;
+    public event EventHandler<LoopbackCapturePacket>? SamplesAvailable;
 
     // ★ 复用的样本缓冲区，避免每个 WASAPI packet 都 new float[]（持续 GC 压力）。
     // 安全性：SamplesAvailable 的消费链是同步的（FeedApp → RingBuffer.Write 立即 Array.Copy 拷走），
@@ -63,17 +111,17 @@ public class LoopbackCapturer : IDisposable
     {
         Stop();
         _cts = new CancellationTokenSource();
-        _consecutiveFailures = 0;
+        _retryTracker.RecordPacketDelivered();
         var token = _cts.Token;
 
-        _captureThread = new Thread(() => CaptureLoopWithRetry(targetPid, token))
+        _captureThread = new Thread(() => CaptureLoopWithRetry(targetPid, CaptureMode, token))
         {
             IsBackground = true,
-            Name = $"LoopbackCapture-PID{targetPid}"
+            Name = $"LoopbackCapture-{CaptureMode}-PID{targetPid}"
         };
         _captureThread.Start();
 
-        Serilog.Log.Information("LoopbackCapturer: Per-Process 捕获启动 PID={Pid}", targetPid);
+        Serilog.Log.Information("LoopbackCapturer: Process Loopback 启动 Mode={Mode} PID={Pid}", CaptureMode, targetPid);
         return Task.CompletedTask;
     }
 
@@ -82,13 +130,13 @@ public class LoopbackCapturer : IDisposable
     /// 当 CaptureLoop 因 COMException 等瞬态错误退出时，
     /// 自动重试（指数退避），直到成功或达到最大重试次数。
     /// </summary>
-    private void CaptureLoopWithRetry(int pid, CancellationToken token)
+    private void CaptureLoopWithRetry(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token)
     {
-        while (!token.IsCancellationRequested && _consecutiveFailures < MaxRetries)
+        while (!token.IsCancellationRequested && _retryTracker.CanRetry)
         {
             try
             {
-                CaptureLoop(pid, token);
+                CaptureLoop(pid, captureMode, token);
                 // CaptureLoop 正常退出 = 被 CancellationToken 取消
                 return;
             }
@@ -98,11 +146,11 @@ public class LoopbackCapturer : IDisposable
             }
             catch (Exception ex)
             {
-                _consecutiveFailures++;
-                int delaySeconds = Math.Min((int)Math.Pow(2, _consecutiveFailures - 1), MaxBackoffSeconds);
+                int failures = _retryTracker.RecordFailure();
+                int delaySeconds = Math.Min((int)Math.Pow(2, failures - 1), MaxBackoffSeconds);
                 Serilog.Log.Warning(ex,
                     "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次），{D}s 后重试 PID={Pid}",
-                    _consecutiveFailures, MaxRetries, delaySeconds, pid);
+                    failures, MaxRetries, delaySeconds, pid);
 
                 // 等待退避时间（如果被取消则立即退出）
                 if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(delaySeconds)))
@@ -110,7 +158,7 @@ public class LoopbackCapturer : IDisposable
             }
         }
 
-        if (_consecutiveFailures >= MaxRetries && !token.IsCancellationRequested)
+        if (!_retryTracker.CanRetry && !token.IsCancellationRequested)
         {
             var msg = $"应用音频捕获失败（PID={pid}），已重试 {MaxRetries} 次";
             Serilog.Log.Error("LoopbackCapturer: {Msg}", msg);
@@ -122,7 +170,7 @@ public class LoopbackCapturer : IDisposable
     /// 核心捕获循环：通过 COM 接口激活 WASAPI Per-Process Loopback。
     /// 异常直接向上抛出，由 CaptureLoopWithRetry 处理重试逻辑。
     /// </summary>
-    private unsafe void CaptureLoop(int pid, CancellationToken token)
+    private unsafe void CaptureLoop(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token)
     {
         IAudioClient? audioClient = null;
         IAudioCaptureClient? captureClient = null;
@@ -131,7 +179,7 @@ public class LoopbackCapturer : IDisposable
         try
         {
             // 激活 Per-Process Loopback IAudioClient
-            audioClient = ActivateProcessLoopbackClient(pid);
+            audioClient = ActivateProcessLoopbackClient(pid, captureMode);
 
             // 初始化为共享模式事件驱动
             var wfx = new WAVEFORMATEX
@@ -171,9 +219,6 @@ public class LoopbackCapturer : IDisposable
 
             Serilog.Log.Information("LoopbackCapturer: WASAPI 流已启动");
 
-            // 成功启动 → 重置连续失败计数
-            _consecutiveFailures = 0;
-
             while (!token.IsCancellationRequested)
             {
                 // 等待音频数据就绪（最多 100ms）
@@ -195,8 +240,12 @@ public class LoopbackCapturer : IDisposable
                         out ulong qpcPos);
                     if (hr < 0) Marshal.ThrowExceptionForHR(hr);
 
+                    const uint AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY = 0x1;
                     const uint AUDCLNT_BUFFERFLAGS_SILENT = 0x2;
+                    const uint AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4;
                     bool isSilent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    bool hasDiscontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+                    bool hasTimestampError = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0;
 
                     // ★ 暂停状态：仍需 ReleaseBuffer 排空 WASAPI 缓冲（否则缓冲满会报错），
                     // 但跳过内存拷贝和事件触发，避免空转开销。
@@ -236,8 +285,16 @@ public class LoopbackCapturer : IDisposable
 
                     hr = captureClient.ReleaseBuffer(numFrames);
                     if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-                    // ★ 携带有效样本数，消费方只读 Count 个，不读整个复用缓冲
-                    SamplesAvailable?.Invoke(this, (samples, sampleCount));
+                    // 携带有效样本数、packet 首帧位置和 100ns QPC，消费方可检测断流并建立时序对齐。
+                    SamplesAvailable?.Invoke(this, new LoopbackCapturePacket(
+                        samples,
+                        sampleCount,
+                        devicePos,
+                        qpcPos,
+                        isSilent,
+                        hasDiscontinuity,
+                        hasTimestampError));
+                    _retryTracker.RecordPacketDelivered();
                     hr = captureClient.GetNextPacketSize(out packetSize);
                     if (hr < 0) Marshal.ThrowExceptionForHR(hr);
                 }
@@ -274,16 +331,17 @@ public class LoopbackCapturer : IDisposable
     /// Windows 10 Build 19041 (20H1) 引入，
     /// 使用 AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK。
     /// </summary>
-    private static IAudioClient ActivateProcessLoopbackClient(int pid)
+    private static IAudioClient ActivateProcessLoopbackClient(int pid, ProcessLoopbackCaptureMode captureMode)
     {
-        // 构建激活参数结构体
+        // 构建激活参数结构体。Exclude 模式由 Windows 聚合所有非 VoicePipe 进程的 render stream，
+        // 不绑定任何物理播放端点，可作为 G20 等 endpoint loopback 不可用时的系统 AEC 主参考。
         var activateParams = new AUDIOCLIENT_ACTIVATION_PARAMS
         {
             ActivationType       = AUDIOCLIENT_ACTIVATION_TYPE.PROCESS_LOOPBACK,
             ProcessLoopbackParams = new AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
             {
                 TargetProcessId  = (uint)pid,
-                ProcessLoopbackMode = PROCESS_LOOPBACK_MODE.INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode = (PROCESS_LOOPBACK_MODE)captureMode,
             }
         };
 

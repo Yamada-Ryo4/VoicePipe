@@ -9,9 +9,21 @@ namespace VoicePipe.Audio;
 
 public record MicInfo(string Id, string Name);
 
+public readonly record struct MicrophoneCapturePacket(
+    float[] Samples,
+    int Count,
+    WaveFormat Format,
+    ulong DevicePosition,
+    ulong QpcPosition100Ns,
+    bool HasDiscontinuity,
+    bool HasTimestampError)
+{
+    public bool TimestampReliable => !HasTimestampError && QpcPosition100Ns != 0;
+}
+
 public class MicCapturer : IDisposable
 {
-    private WasapiCapture? _capture;
+    private TimestampedWasapiCapture? _capture;
     private MMDevice? _device;
     private bool _disposed;
     private readonly object _sync = new(); // ★ 保护 _capture/_device，防止后台初始化与 Stop 并发竞态 (B3)
@@ -31,7 +43,7 @@ public class MicCapturer : IDisposable
     public string? CurrentDeviceId => _currentDeviceId;
     public bool IsAlive => _capture != null && !_disposed;
 
-    public event EventHandler<(float[] Samples, int Count, WaveFormat Format)>? SamplesAvailable;
+    public event EventHandler<MicrophoneCapturePacket>? SamplesAvailable;
     public WaveFormat? OutputFormat => _capture?.WaveFormat;
 
     // ★ 复用的转换缓冲区，避免每次 DataAvailable 回调都 new float[]。
@@ -52,14 +64,14 @@ public class MicCapturer : IDisposable
         // 在 MTA 线程中做 WASAPI 初始化
         Task.Run(() =>
         {
-            WasapiCapture? cap = null;
+            TimestampedWasapiCapture? cap = null;
             MMDevice? dev = null;
             try
             {
                 // 先在锁外做耗时的 COM 初始化（避免长时间持锁）
                 using var enumerator = new MMDeviceEnumerator();
                 dev = enumerator.GetDevice(deviceId);
-                cap = new WasapiCapture(dev) { ShareMode = AudioClientShareMode.Shared };
+                cap = new TimestampedWasapiCapture(dev);
 
                 lock (_sync)
                 {
@@ -89,15 +101,26 @@ public class MicCapturer : IDisposable
                         //   如果不是用户主动 Stop（generation 未变 + 未 Dispose），延迟 2 秒后用原 deviceId 重试。
                         //   重试期间持续检查 generation，若用户手动切了麦克风就放弃重连。
                         bool shouldReconnect;
+                        TimestampedWasapiCapture? stoppedCapture = null;
                         lock (_sync)
                         {
                             shouldReconnect = !_disposed && _generation == capturedGeneration;
-                            // 清掉当前 capture 引用，让重连能重建
+                            // 清掉当前 capture 引用，让重连能重建；旧对象在回调返回后后台释放。
                             if (shouldReconnect)
                             {
+                                stoppedCapture = _capture;
                                 _capture = null;
+                                _device = null;
                                 _currentDeviceId = null;
                             }
+                        }
+                        if (stoppedCapture != null)
+                        {
+                            _ = Task.Run(() =>
+                            {
+                                try { stoppedCapture.Dispose(); } catch { }
+                                try { dev.Dispose(); } catch { }
+                            });
                         }
                         if (shouldReconnect)
                         {
@@ -145,15 +168,21 @@ public class MicCapturer : IDisposable
         });
     }
 
-    private void OnDataAvailable(object? sender, WaveInEventArgs e)
+    private void OnDataAvailable(object? sender, WasapiCapturePacket e)
     {
-        // ★ 用 sender（触发事件的 WasapiCapture 实例）而非字段 _capture：
-        //   避免与并发 Stop()（置 _capture=null）产生空引用竞态。
-        if (e.BytesRecorded == 0 || sender is not WasapiCapture capture) return;
-        var fmt = capture.WaveFormat;
-        int count = ConvertToFloat32(e.Buffer, e.BytesRecorded, fmt);
+        if (e.BytesRecorded == 0) return;
+        int count = ConvertToFloat32(e.Buffer, e.BytesRecorded, e.Format);
         if (count > 0)
-            SamplesAvailable?.Invoke(this, (_convertBuffer, count, fmt));
+        {
+            SamplesAvailable?.Invoke(this, new MicrophoneCapturePacket(
+                _convertBuffer,
+                count,
+                e.Format,
+                e.DevicePosition,
+                e.QpcPosition100Ns,
+                e.HasDiscontinuity,
+                e.HasTimestampError));
+        }
     }
 
     /// <summary>

@@ -32,26 +32,40 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
 
     private readonly object _sync = new();
     private readonly Dictionary<string, (RenderReferenceChannel Channel, RenderReferenceCapturer Capturer)> _captures = new();
-    // App 路径回退参考：当设备级 loopback 拿不到数据时（如某些 USB 音箱驱动不支持 loopback），
-    // 进程级 loopback 捕获到的 App 音频作为 AEC 参考。这保证即使设备 loopback 失效，
+    // ★ 全系统聚合参考：用 PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE 捕获除 VoicePipe 自身以外
+    //   的全部系统播放音频，不绑定任何物理端点。它是 AEC 的主参考源；设备级 loopback 与选中进程
+    //   App 回退仅在聚合捕获失败时兜底，绝不能与聚合同时下混进同一个 AEC 帧。
+    private RenderReferenceChannel? _aggregateChannel;
+    private LoopbackCapturer? _aggregateCapturer;
+    private readonly CaptureStartGate _aggregateStartGate = new();
+    private int _aggregateTargetPid;
+    // App 路径回退参考：当聚合 + 设备级 loopback 都拿不到数据时（如某些 USB 音箱驱动不支持 loopback），
+    // 选中进程的进程级 loopback 音频作为 AEC 参考。这保证即使设备 loopback 失效，
     // 正在播放的音频仍能被 AEC 用作参考信号。
     private RenderReferenceChannel? _appFallbackChannel;
-    // 无数据通道检测：记录每个通道上次有数据的时间，持续无数据的通道从快照中剔除，
-    // 避免空通道拖慢 SpeexDSP 多参考收敛。
-    private readonly Dictionary<string, long> _lastDataTick = new();
-    // 已剔除的设备 ID 黑名单：防止 RefreshEndpoints 反复重新加入被剔除的设备，
-    // 导致 SpeexDSP 反复重置、预适应状态丢失。
-    private readonly HashSet<string> _deadEndpointBlacklist = new();
-    private const long DeadChannelTimeoutMs = 10_000; // 10 秒无数据即剔除
-    private long _lastChannelPruneTick;
     private CancellationTokenSource? _cts;
     private Task? _refreshTask;
-    private volatile RenderReferenceChannel[] _channelSnapshot = Array.Empty<RenderReferenceChannel>();
+    private volatile RenderReferenceChannel[] _endpointSnapshot = Array.Empty<RenderReferenceChannel>();
+    // ★ ChannelCount 稳定为 1（启用且聚合/回退/端点至少一个可用时），避免参考端点增删导致
+    //   SpeexDSP/WebRTC 反复 Configure/Reset，丢失预适应状态。
+    private volatile int _channelCount;
+    private int _generation;
+    private RenderReferenceChannel? _currentSource;
+    private string? _currentSourceName;
     private bool _enabled;
     private bool _disposed;
     private long _lastStatsLogTick;
 
-    public int ChannelCount => _channelSnapshot.Length;
+    public int ChannelCount => _channelCount;
+    public int Generation => Volatile.Read(ref _generation);
+
+    public bool TryGetLastPacketTiming(out AudioPacketTiming timing)
+    {
+        var source = _currentSource;
+        if (source != null) return source.TryGetLastReadFrameTiming(out timing);
+        timing = default;
+        return false;
+    }
 
     public static bool IsExcludedEndpointName(string friendlyName)
     {
@@ -83,12 +97,16 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
             {
                 startCts = new CancellationTokenSource();
                 _cts = startCts;
-                // 创建 App 回退参考通道（始终存在，只有被喂入数据时才有内容）
+                // App 回退参考通道：始终存在，只有被 FeedAppReference 喂入数据时才有内容。
                 _appFallbackChannel ??= new RenderReferenceChannel("app-fallback", "App路径回退参考");
+                _channelCount = 1;
             }
             else
             {
                 _appFallbackChannel = null;
+                _channelCount = 0;
+                _currentSource = null;
+                _currentSourceName = null;
             }
         }
 
@@ -102,16 +120,131 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
         var token = startCts!.Token;
         _refreshTask = Task.Run(async () =>
         {
+            StartAggregateCapturer();
             RefreshEndpoints();
             while (!token.IsCancellationRequested)
             {
                 try { await Task.Delay(2000, token); }
                 catch (OperationCanceledException) { break; }
                 if (!token.IsCancellationRequested) RefreshEndpoints();
-                if (!token.IsCancellationRequested) PruneDeadChannels();
                 if (!token.IsCancellationRequested) LogReferenceStatsIfDue();
             }
         }, token);
+    }
+
+    /// <summary>
+    /// 设置聚合 Process Loopback 要排除的目标 PID（VoicePipe 自身）。
+    /// 必须在 SetEnabled(true) 之前或刚启动后调用一次，聚合 Capturer 才会以 Exclude 模式工作。
+    /// </summary>
+    internal void SetAggregateTargetPid(int pid)
+    {
+        lock (_sync)
+        {
+            _aggregateTargetPid = pid;
+        }
+        // 若已启用且聚合 Capturer 还没起，立即尝试启动一次。
+        if (_enabled && _aggregateCapturer == null && Volatile.Read(ref _aggregateTargetPid) == pid)
+        {
+            _ = Task.Run(StartAggregateCapturer);
+        }
+    }
+
+    private void StartAggregateCapturer()
+    {
+        if (!_aggregateStartGate.TryClaim()) return;
+        try
+        {
+            int pid;
+            lock (_sync)
+            {
+                if (!_enabled || _disposed) return;
+                pid = _aggregateTargetPid;
+                if (pid == 0) return; // PipelineManager 还没设置 VoicePipe PID
+                if (_aggregateCapturer != null) return;
+                _aggregateChannel ??= new RenderReferenceChannel("aggregate", "全系统聚合参考");
+            }
+
+            var capturer = new LoopbackCapturer(ProcessLoopbackCaptureMode.ExcludeTargetProcessTree);
+            capturer.SamplesAvailable += (_, args) =>
+            {
+                // 聚合参考只供 AEC，绝不混入 VB-Cable 输出，也绝不本地监听。
+                var channel = _aggregateChannel;
+                if (channel == null) return;
+                int frames = args.Count / 2;
+                if (frames <= 0) return;
+                EnsureAggregateMonoBuffer(frames);
+                var samples = args.Samples;
+                int offset = 0;
+                for (int i = 0; i < frames; i++)
+                {
+                    _aggregateMono[i] = (samples[offset] + samples[offset + 1]) * 0.5f;
+                    offset += 2;
+                }
+                channel.Write(
+                    _aggregateMono,
+                    frames,
+                    args.DevicePosition,
+                    args.QpcPosition100Ns,
+                    args.TimestampReliable && !args.HasDiscontinuity,
+                    args.HasDiscontinuity);
+            };
+            capturer.CaptureFailed += (_, msg) => HandleAggregateCaptureFailed(capturer, msg);
+            lock (_sync)
+            {
+                if (_disposed || !_enabled)
+                {
+                    _ = Task.Run(() => { try { capturer.Dispose(); } catch { } });
+                    return;
+                }
+                // 在线程启动前先登记实例，确保它即使立即失败，CaptureFailed 也能识别并重建。
+                _aggregateCapturer = capturer;
+            }
+
+            try
+            {
+                capturer.StartAsync(pid).GetAwaiter().GetResult();
+            }
+            catch
+            {
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_aggregateCapturer, capturer)) _aggregateCapturer = null;
+                }
+                throw;
+            }
+            Serilog.Log.Information("SystemRenderReferenceManager: 聚合 Process Loopback 启动 Exclude PID={Pid}", pid);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "SystemRenderReferenceManager: 聚合 Process Loopback 启动失败，回退到 App/设备级 loopback");
+        }
+        finally
+        {
+            _aggregateStartGate.Release();
+        }
+    }
+
+    private void HandleAggregateCaptureFailed(LoopbackCapturer failedCapturer, string message)
+    {
+        bool restart;
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_aggregateCapturer, failedCapturer)) return;
+            _aggregateCapturer = null;
+            _aggregateChannel = new RenderReferenceChannel("aggregate", "全系统聚合参考");
+            restart = _enabled && !_disposed;
+        }
+
+        Serilog.Log.Warning("SystemRenderReferenceManager: 聚合 Process Loopback 捕获失败 {Msg}，将重新创建", message);
+        _ = Task.Run(() => { try { failedCapturer.Dispose(); } catch { } });
+        if (restart) _ = Task.Run(StartAggregateCapturer);
+    }
+
+    private float[] _aggregateMono = new float[4096];
+    private void EnsureAggregateMonoBuffer(int frames)
+    {
+        if (_aggregateMono.Length < frames)
+            _aggregateMono = new float[frames];
     }
 
     private void RefreshEndpoints()
@@ -130,12 +263,6 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
                     string name = device.FriendlyName;
                     string metadata = EndpointMetadataReader.GetRenderEndpointMetadata(device.ID);
                     if (IsExcludedEndpoint(name, metadata))
-                    {
-                        device.Dispose();
-                        continue;
-                    }
-                    // 跳过已剔除黑名单中的设备，防止反复加入->剔除->重置 SpeexDSP
-                    if (_deadEndpointBlacklist.Contains(device.ID))
                     {
                         device.Dispose();
                         continue;
@@ -195,16 +322,6 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
                     Serilog.Log.Warning(ex, "SystemRenderReferenceManager: 参考设备启动失败 {Name}", pair.Value.Name);
                 }
             }
-            // App 回退通道始终加入快照：它只有在被 FeedAppReference 喂入数据时才有内容。
-            // 如果设备级 loopback 正常工作，设备通道已有相同音频，AEC 多一路相同参考不会造成问题
-            // （SpeexDSP MCF 可以处理多参考通道）；如果设备级 loopback 失效，这路是唯一的参考。
-            // 新通道初始标记为"刚加入"，给 10 秒宽限期等数据到达
-            long now = Environment.TickCount64;
-            foreach (var pair in found)
-            {
-                if (!_lastDataTick.ContainsKey(pair.Key))
-                    _lastDataTick[pair.Key] = now;
-            }
             RebuildChannelSnapshot();
         }
 
@@ -217,18 +334,34 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
         if (now - Interlocked.Read(ref _lastStatsLogTick) < 60_000) return;
         Interlocked.Exchange(ref _lastStatsLogTick, now);
 
-        foreach (var channel in _channelSnapshot)
+        RenderReferenceChannel? aggregate;
+        RenderReferenceChannel? appFallback;
+        RenderReferenceChannel[] endpoints;
+        lock (_sync)
         {
-            RenderReferenceStats stats = channel.GetStats();
-            Serilog.Log.Information(
-                "AEC参考统计: Device={Device} Buffered={Buffered} Drop={Dropped} Repeat={Repeated} UnderrunFrames={Underruns} OverrunSamples={Overruns}",
-                stats.DeviceName,
-                stats.BufferedSamples,
-                stats.DriftDroppedSamples,
-                stats.DriftRepeatedSamples,
-                stats.UnderrunFrames,
-                stats.OverrunSamples);
+            aggregate = _aggregateChannel;
+            appFallback = _appFallbackChannel;
+            endpoints = _endpointSnapshot;
         }
+
+        if (aggregate != null) LogStats(aggregate);
+        if (appFallback != null) LogStats(appFallback);
+        foreach (var channel in endpoints) LogStats(channel);
+
+        Serilog.Log.Information("AEC参考主源: {Source}", _currentSourceName ?? "None");
+    }
+
+    private static void LogStats(RenderReferenceChannel channel)
+    {
+        RenderReferenceStats stats = channel.GetStats();
+        Serilog.Log.Information(
+            "AEC参考统计: Device={Device} Buffered={Buffered} Drop={Dropped} Repeat={Repeated} UnderrunFrames={Underruns} OverrunSamples={Overruns}",
+            stats.DeviceName,
+            stats.BufferedSamples,
+            stats.DriftDroppedSamples,
+            stats.DriftRepeatedSamples,
+            stats.UnderrunFrames,
+            stats.OverrunSamples);
     }
 
     /// <summary>
@@ -237,118 +370,115 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
     /// 输入为交错立体声 float（与 FeedApp 相同格式），内部下混为单声道。
     /// </summary>
     private float[] _appRefMono = new float[4096];
-    public void FeedAppReference(float[] samples, int count)
+    public void FeedAppReference(LoopbackCapturePacket packet, int offset = 0)
     {
-        if (count <= 0 || _appFallbackChannel == null) return;
+        var appFallback = _appFallbackChannel;
+        if (packet.Count <= 0 || appFallback == null) return;
+        // 聚合健康时不维护一个永远没人消费的备用 FIFO；否则会持续满载覆盖并产生巨量 Overrun。
+        if (!AecReferenceSourceSelector.ShouldBufferAppFallback(_aggregateChannel)) return;
 
-        // 下混立体声为单声道
-        int frames = count / 2;
+        // 下混立体声为单声道（考虑 offset）
+        int frames = packet.Count / 2;
         if (_appRefMono.Length < frames)
             Array.Resize(ref _appRefMono, frames);
         for (int i = 0; i < frames; i++)
-            _appRefMono[i] = (samples[i * 2] + samples[i * 2 + 1]) * 0.5f;
+        {
+            int src = offset + i * 2;
+            _appRefMono[i] = (packet.Samples[src] + packet.Samples[src + 1]) * 0.5f;
+        }
 
-        _appFallbackChannel.Write(_appRefMono, frames);
-        // 标记 App 回退通道有数据
-        _lastDataTick[_appFallbackChannel.DeviceId] = Environment.TickCount64;
+        appFallback.Write(
+            _appRefMono,
+            frames,
+            packet.DevicePosition,
+            packet.QpcPosition100Ns,
+            packet.TimestampReliable && !packet.HasDiscontinuity,
+            packet.HasDiscontinuity);
     }
 
     public bool TryReadFrame(float[] interleaved, int frameSize)
     {
-        var channels = _channelSnapshot;
-        if (channels.Length == 0 || interleaved.Length < frameSize * channels.Length) return false;
+        // ChannelCount 稳定为 1（启用时）。AEC 每帧只从选择器挑出的唯一主源读取，
+        // 不再把多路参考同时下混——同一段声音以不同延迟叠加会让 AEC3 收敛变差。
+        if (_channelCount <= 0 || interleaved.Length < frameSize) return false;
 
-        Array.Clear(interleaved, 0, frameSize * channels.Length);
-        bool any = false;
-        long now = Environment.TickCount64;
-        for (int channel = 0; channel < channels.Length; channel++)
-        {
-            bool hadAudio = channels[channel].ReadFrame(interleaved, 0, frameSize, channel, channels.Length);
-            if (hadAudio)
-            {
-                any = true;
-                // 记录此通道最近有数据的时间
-                _lastDataTick[channels[channel].DeviceId] = now;
-            }
-        }
-        return any;
-    }
-
-    /// <summary>
-    /// 剔除持续无数据的参考通道（如 USB 音箱不支持 loopback 的设备级捕获）。
-    /// 这些空通道让 SpeexDSP 多参考滤波器浪费算力、拖慢收敛。
-    /// 剔除后重新配置 SpeexDSP 的通道数，只保留有实际音频的通道。
-    /// </summary>
-    private void PruneDeadChannels()
-    {
-        long now = Environment.TickCount64;
-        // 只每 10 秒检查一次
-        if (now - Interlocked.Read(ref _lastChannelPruneTick) < DeadChannelTimeoutMs) return;
-        Interlocked.Exchange(ref _lastChannelPruneTick, now);
-
-        List<string>? toRemove = null;
-        foreach (var kv in _lastDataTick)
-        {
-            if (now - kv.Value > DeadChannelTimeoutMs)
-            {
-                (toRemove ??= new List<string>()).Add(kv.Key);
-            }
-        }
-        if (toRemove == null) return;
-
+        RenderReferenceChannel? aggregate;
+        RenderReferenceChannel? appFallback;
+        RenderReferenceChannel[] endpoints;
         lock (_sync)
         {
-            if (!_enabled || _disposed) return;
+            if (!_enabled) return false;
+            aggregate = _aggregateChannel;
+            appFallback = _appFallbackChannel;
+            endpoints = _endpointSnapshot;
+        }
 
-            bool changed = false;
-            foreach (var id in toRemove)
-            {
-                if (_captures.TryGetValue(id, out var entry))
-                {
-                    Serilog.Log.Information("AEC参考设备剔除（持续无数据）: {Name}", entry.Channel.DeviceName);
-                    _ = Task.Run(() => { try { entry.Capturer.Dispose(); } catch { } });
-                    _captures.Remove(id);
-                    _lastDataTick.Remove(id);
-                    _deadEndpointBlacklist.Add(id); // 加入黑名单，防止 RefreshEndpoints 反复重新加入
-                    changed = true;
-                }
-            }
+        RenderReferenceChannel? primary = AecReferenceSourceSelector.Select(aggregate, appFallback, endpoints);
+        if (primary == null)
+        {
+            UpdateCurrentSource(null);
+            Array.Clear(interleaved, 0, frameSize);
+            return false;
+        }
 
-            if (changed)
-            {
-                RebuildChannelSnapshot();
-            }
+        if (!ReferenceEquals(primary, _currentSource))
+            primary.ResetToLatestWindow(RenderReferenceChannel.TargetBufferedSamples);
+        UpdateCurrentSource(primary);
+        if (primary.ConsumeLastWriteDiscontinuity())
+            Interlocked.Increment(ref _generation);
+        bool hadAudio = primary.ReadFrame(interleaved, 0, frameSize, 0, 1);
+        if (!hadAudio) Array.Clear(interleaved, 0, frameSize);
+        return hadAudio;
+    }
+
+    private void UpdateCurrentSource(RenderReferenceChannel? source)
+    {
+        if (!ReferenceEquals(_currentSource, source))
+            Interlocked.Increment(ref _generation);
+        _currentSource = source;
+        string name = source?.DeviceName ?? "None";
+        string current = _currentSourceName ?? "None";
+        if (!string.Equals(current, name, StringComparison.Ordinal))
+        {
+            _currentSourceName = name;
+            Serilog.Log.Information("AEC参考源切换: {Source}", name);
         }
     }
 
     private void RebuildChannelSnapshot()
     {
+        // 快照现在只包含设备级 endpoint loopback 通道；聚合和 App 回退由 TryReadFrame
+        // 直接经 AecReferenceSourceSelector 选择，不再混入这个数组。
         var channels = _captures.OrderBy(p => p.Key, StringComparer.Ordinal)
             .Select(p => p.Value.Channel)
-            .ToList();
-        if (_appFallbackChannel != null)
-            channels.Add(_appFallbackChannel);
-        _channelSnapshot = channels.ToArray();
+            .ToArray();
+        _endpointSnapshot = channels;
     }
 
     private void Stop()
     {
         CancellationTokenSource? cts;
         RenderReferenceCapturer[] captures;
+        LoopbackCapturer? aggregateCapturer;
         lock (_sync)
         {
             cts = _cts;
             _cts = null;
             captures = _captures.Values.Select(x => x.Capturer).ToArray();
             _captures.Clear();
-            _lastDataTick.Clear();
-            _deadEndpointBlacklist.Clear();
             _appFallbackChannel = null;
-            _channelSnapshot = Array.Empty<RenderReferenceChannel>();
+            _aggregateChannel = null;
+            aggregateCapturer = _aggregateCapturer;
+            _aggregateCapturer = null;
+            _endpointSnapshot = Array.Empty<RenderReferenceChannel>();
+            _channelCount = 0;
+            _currentSource = null;
+            _currentSourceName = null;
         }
         try { cts?.Cancel(); } catch { }
         try { cts?.Dispose(); } catch { }
         foreach (var capture in captures) _ = Task.Run(capture.Dispose);
+        if (aggregateCapturer != null) _ = Task.Run(() => { try { aggregateCapturer.Dispose(); } catch { } });
     }
 
     private static void ReleaseCollection(MMDeviceCollection collection)

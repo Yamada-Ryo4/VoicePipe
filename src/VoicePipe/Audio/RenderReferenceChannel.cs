@@ -9,6 +9,11 @@ internal readonly record struct RenderReferenceStats(
     long DriftDroppedSamples,
     long DriftRepeatedSamples);
 
+internal readonly record struct AudioPacketTiming(
+    ulong DevicePosition,
+    ulong QpcPosition100Ns,
+    int FrameCount);
+
 /// <summary>一个播放端点的有界 48kHz 单声道参考 FIFO。</summary>
 /// <remarks>
 /// 当捕获时钟与管线时钟存在漂移时，FIFO 水位会缓慢偏离目标。旧实现直接 drop/repeat
@@ -18,13 +23,14 @@ internal readonly record struct RenderReferenceStats(
 /// </remarks>
 internal sealed class RenderReferenceChannel
 {
-    private const int Capacity = AudioFormat.SampleRate / 2; // 500ms
+    private const int DefaultCapacity = AudioFormat.SampleRate / 2; // 500ms
+    private readonly int _capacity; // 可配置容量，默认 500ms
     // 目标缓冲 50ms：WASAPI loopback 以 ~10ms 突发包到达，水位会在目标附近 ±10ms 抖动。
     // 50ms 目标给突发抖动足够余量，不会每帧都触发 drift 修正。
     internal const int TargetBufferedSamples = MicrophoneFrameProcessor.FrameSize * 5; // 50ms (2400 samples)
     // 滞后带 20ms：只有水位偏离目标超过 20ms 才触发修正，避免突发抖动引起的震荡。
     internal const int DriftHysteresisSamples = MicrophoneFrameProcessor.FrameSize * 2; // 20ms (960 samples)
-    private readonly float[] _buffer = new float[Capacity];
+    private readonly float[] _buffer;
     private readonly object _sync = new();
     private int _read;
     private int _write;
@@ -32,47 +38,121 @@ internal sealed class RenderReferenceChannel
     private int _startupDelaySamples = TargetBufferedSamples;
     private float _lastReadSample;
     private bool _hasLastReadSample;
+    private long _lastWriteTick;
+    private ulong _nextReadDevicePosition;
+    private ulong _nextReadQpcPosition100Ns;
+    private AudioPacketTiming _lastPacketTiming;
+    private AudioPacketTiming _lastReadFrameTiming;
+    private bool _hasReliablePacketTiming;
+    private bool _hasReliableReadTiming;
+    private bool _lastReadFrameTimingReliable;
+    private bool _lastWriteHadDiscontinuity;
 
     public string DeviceId { get; }
     public string DeviceName { get; }
     internal int BufferedSamples { get { lock (_sync) return _available; } }
+    internal long LastWriteTick => Interlocked.Read(ref _lastWriteTick);
     internal long OverrunSamples { get; private set; }
     internal long UnderrunFrames { get; private set; }
     internal long DriftDroppedSamples { get; private set; }
     internal long DriftRepeatedSamples { get; private set; }
 
-    public RenderReferenceChannel(string deviceId, string deviceName)
+    public RenderReferenceChannel(string deviceId, string deviceName, int capacitySamples = 0)
     {
         DeviceId = deviceId;
         DeviceName = deviceName;
+        _capacity = capacitySamples > 0 ? capacitySamples : DefaultCapacity;
+        _buffer = new float[_capacity];
     }
 
     public void Write(float[] samples, int count)
+        => Write(samples, count, 0, 0, timestampReliable: false, hasDiscontinuity: false);
+
+    internal void Write(
+        float[] samples,
+        int count,
+        ulong devicePosition,
+        ulong qpcPosition100Ns,
+        bool timestampReliable,
+        bool hasDiscontinuity = false)
     {
         if (count <= 0) return;
         lock (_sync)
         {
-            int start = 0;
-            if (count > Capacity)
+            Interlocked.Exchange(ref _lastWriteTick, Environment.TickCount64);
+            _lastWriteHadDiscontinuity |= hasDiscontinuity;
+            if (hasDiscontinuity) ClearQueuedDataLocked();
+            _hasReliablePacketTiming = timestampReliable;
+            if (timestampReliable)
             {
-                start = count - Capacity;
+                _lastPacketTiming = new AudioPacketTiming(devicePosition, qpcPosition100Ns, count);
+                if (_available == 0 || !_hasReliableReadTiming)
+                {
+                    // 若前方仍有无时间戳样本，根据其数量反推 FIFO 头部时间；这样后续可靠 packet
+                    // 能重新建立整条排队时间线，而不是等到 FIFO 完全清空。
+                    _nextReadDevicePosition = devicePosition - (ulong)Math.Min(_available, (int)Math.Min(devicePosition, int.MaxValue));
+                    long queued100Ns = (long)_available * 10_000_000 / AudioFormat.SampleRate;
+                    _nextReadQpcPosition100Ns = qpcPosition100Ns > (ulong)queued100Ns
+                        ? qpcPosition100Ns - (ulong)queued100Ns
+                        : 0;
+                    _hasReliableReadTiming = _nextReadQpcPosition100Ns != 0;
+                }
+            }
+            else
+            {
+                _hasReliableReadTiming = false;
+            }
+            int start = 0;
+            if (count > _capacity)
+            {
+                start = count - _capacity;
                 OverrunSamples += start;
-                count = Capacity;
+                count = _capacity;
+                AdvanceReadTimingLocked(start);
             }
             for (int i = 0; i < count; i++)
             {
                 _buffer[_write] = samples[start + i];
-                _write = (_write + 1) % Capacity;
-                if (_available == Capacity)
+                _write = (_write + 1) % _capacity;
+                if (_available == _capacity)
                 {
-                    _read = (_read + 1) % Capacity;
+                    _read = (_read + 1) % _capacity;
                     OverrunSamples++;
+                    AdvanceReadTimingLocked(1);
                 }
                 else
                 {
                     _available++;
                 }
             }
+        }
+    }
+
+    internal bool TryGetLastPacketTiming(out AudioPacketTiming timing)
+    {
+        lock (_sync)
+        {
+            timing = _lastPacketTiming;
+            return _hasReliablePacketTiming;
+        }
+    }
+
+    internal bool ConsumeLastWriteDiscontinuity()
+    {
+        lock (_sync)
+        {
+            bool discontinuity = _lastWriteHadDiscontinuity;
+            _lastWriteHadDiscontinuity = false;
+            return discontinuity;
+        }
+    }
+
+    internal bool TryGetLastReadFrameTiming(out AudioPacketTiming timing)
+    {
+        lock (_sync)
+        {
+            timing = _lastReadFrameTiming;
+            return _lastReadFrameTimingReliable && timing.FrameCount > 0;
         }
     }
 
@@ -88,6 +168,25 @@ internal sealed class RenderReferenceChannel
                 UnderrunFrames,
                 DriftDroppedSamples,
                 DriftRepeatedSamples);
+        }
+    }
+
+    /// <summary>
+    /// 切换到该通道作为主参考前，丢弃长期未消费造成的旧积压，只保留最新窗口。
+    /// 同时恢复固定启动水位，避免切换瞬间把未知年龄的样本直接送入 AEC。
+    /// </summary>
+    internal void ResetToLatestWindow(int samplesToKeep)
+    {
+        lock (_sync)
+        {
+            int keep = Math.Clamp(samplesToKeep, 0, _available);
+            int drop = _available - keep;
+            _read = (_read + drop) % _capacity;
+            _available = keep;
+            AdvanceReadTimingLocked(drop);
+            _startupDelaySamples = TargetBufferedSamples;
+            _lastReadSample = 0f;
+            _hasLastReadSample = false;
         }
     }
 
@@ -127,6 +226,15 @@ internal sealed class RenderReferenceChannel
             // 实际可用的源样本数（不能超过 FIFO 存量）
             int availableForRead = Math.Min(sourceCount, _available);
             int samplesAvailableAtStart = _available;
+            _lastReadFrameTimingReliable = false;
+            if (_startupDelaySamples <= 0 && availableForRead > 0 && _hasReliableReadTiming)
+            {
+                _lastReadFrameTiming = new AudioPacketTiming(
+                    _nextReadDevicePosition,
+                    _nextReadQpcPosition100Ns,
+                    availableForRead);
+                _lastReadFrameTimingReliable = true;
+            }
 
             if (availableForRead <= 0)
             {
@@ -217,10 +325,30 @@ internal sealed class RenderReferenceChannel
     private float ReadOneSampleLocked()
     {
         float sample = _buffer[_read];
-        _read = (_read + 1) % Capacity;
+        _read = (_read + 1) % _capacity;
         _available--;
+        AdvanceReadTimingLocked(1);
         _lastReadSample = sample;
         _hasLastReadSample = true;
         return sample;
+    }
+
+    private void AdvanceReadTimingLocked(int samples)
+    {
+        if (!_hasReliableReadTiming || samples <= 0) return;
+        _nextReadDevicePosition += (ulong)samples;
+        _nextReadQpcPosition100Ns += (ulong)((long)samples * 10_000_000 / AudioFormat.SampleRate);
+    }
+
+    private void ClearQueuedDataLocked()
+    {
+        _read = 0;
+        _write = 0;
+        _available = 0;
+        _startupDelaySamples = TargetBufferedSamples;
+        _lastReadSample = 0f;
+        _hasLastReadSample = false;
+        _hasReliableReadTiming = false;
+        _lastReadFrameTimingReliable = false;
     }
 }

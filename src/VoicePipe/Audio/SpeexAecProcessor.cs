@@ -5,6 +5,12 @@ namespace VoicePipe.Audio;
 internal interface IAecReferenceProvider
 {
     int ChannelCount { get; }
+    int Generation => 0;
+    bool TryGetLastPacketTiming(out AudioPacketTiming timing)
+    {
+        timing = default;
+        return false;
+    }
     bool TryReadFrame(float[] interleaved, int frameSize);
 }
 
@@ -14,6 +20,7 @@ internal interface IAudioFrameEchoCanceller : IDisposable
     int ReferenceChannels { get; }
     void Configure(int referenceChannels);
     void ProcessFrame(float[] microphone, float[] referenceInterleaved, int referenceChannels, float[] output);
+    void SetStreamDelayMs(int delayMs) { }
     void Reset();
 }
 

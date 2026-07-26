@@ -201,6 +201,26 @@ public class AudioMixEngine : IWaveProvider, IDisposable
 
     public void FeedMic(float[] samples, WaveFormat srcFormat) => FeedMic(samples, samples.Length, srcFormat);
 
+    public void FeedMic(MicrophoneCapturePacket packet)
+    {
+        // Resample 后由分帧器按实际消费位置推进 packet 首帧 QPC，确保每个 480-sample AEC 帧
+        // 使用自己的 capture 时间戳，而不是回调完成后的旧/新 packet 时间。
+        var (buf, len) = Resample(packet.Samples, packet.Count, packet.Format);
+        ulong pipelineDevicePosition = packet.DevicePosition;
+        if (packet.Format.SampleRate > 0 && packet.Format.SampleRate != AudioFormat.SampleRate)
+        {
+            pipelineDevicePosition = (ulong)Math.Round(
+                packet.DevicePosition * (double)AudioFormat.SampleRate / packet.Format.SampleRate);
+        }
+        _micProcessor.ProcessStereo48k(
+            buf,
+            len,
+            pipelineDevicePosition,
+            packet.QpcPosition100Ns,
+            packet.TimestampReliable && !packet.HasDiscontinuity);
+        _micBuffer.Write(buf, 0, len);
+    }
+
     public void FeedMic(float[] samples, int count, WaveFormat srcFormat)
     {
         // ★ Resample 返回缓存数组 + 有效长度，Write 用显式长度避免 ToArray()

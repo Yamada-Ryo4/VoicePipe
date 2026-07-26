@@ -14,6 +14,11 @@ public class PipelineManager : IDisposable
     // Windows Per-Process Loopback API 不允许对已关闭的 PID 重新激活（E_UNEXPECTED），
     // 所以必须保持所有用过的 capturer 在后台运行，切换时直接复用。
     private readonly Dictionary<int, LoopbackCapturer> _loopbackCache = new();
+    // ★ 当前唯一允许把进程级 loopback 喂入 AEC App 回退参考的 PID。
+    //   聚合 Process Loopback（Exclude VoicePipe 自身）是 AEC 主参考；只有它失败时，
+    //   才回退到这个选中进程的 App 参考。历史上"所有缓存 PID 同时写一个 FIFO"的多进程方案
+    //   会导致 FIFO 溢出 + 参考失真 + E_UNEXPECTED，已彻底移除。
+    private volatile int _aecFallbackPid;
     private volatile int _currentPid;
     private MicCapturer? _micCapture;
     private VirtualMicWriter? _writer;
@@ -22,6 +27,8 @@ public class PipelineManager : IDisposable
     public PipelineManager()
     {
         _mixer.SetAecReferenceProvider(_aecReferences);
+        // 聚合 Process Loopback 排除 VoicePipe 自身进程树，捕获其余所有应用的系统播放音频。
+        _aecReferences.SetAggregateTargetPid(Environment.ProcessId);
     }
 
     // ★ 串行化 StartAsync/StopAsync，防止运行中快速切换音源/麦克风时
@@ -77,21 +84,18 @@ public class PipelineManager : IDisposable
         {
             _mixer.EchoCancellationEnabled = value;
             // 参考通道始终保持运行（只要有麦克风），即使 AEC 开关关闭。
-            // 这样 SpeexDSP 在后台持续适应，用户开/关 AEC 时是即时切换。
+            // 这样 AEC 在后台持续适应，用户开/关 AEC 时是即时切换。
             _aecReferences.SetEnabled(_micCapture != null);
 
-            // 如果当前处于麦克风直通模式（StopAppOnly 已暂停 loopback），
-            // 开启 AEC 时需要恢复 loopback 运行（仅喂 AEC 参考，不混入输出）。
-            if (value && _currentPid == 0)
+            // ★ loopback 始终保持运行（不管 AEC 开关），保证预适应参考信号不断。
+            // 之前关闭 AEC 时暂停 loopback 导致参考信号中断，再开时需要重新收敛。
+            if (_currentPid == 0)
             {
-                foreach (var capturer in _loopbackCache.Values)
-                    capturer.Paused = false;
-            }
-            else if (!value && _currentPid == 0)
-            {
-                // 关闭 AEC 时，如果还在直通模式，重新暂停 loopback（省 CPU）
-                foreach (var capturer in _loopbackCache.Values)
-                    capturer.Paused = true;
+                // 直通模式：loopback 只喂 AEC 参考，不混入输出。
+                // 仅恢复当前 AEC 回退 PID 对应的 Capturer，避免历史缓存 PID 同时写 App 参考 FIFO。
+                int fallbackPid = _aecFallbackPid;
+                foreach (var kv in _loopbackCache)
+                    kv.Value.Paused = kv.Key != fallbackPid;
             }
         }
     }
@@ -199,6 +203,8 @@ public class PipelineManager : IDisposable
 
         // 切换当前 PID（影响哪个 capturer 的数据会被喂入 mixer）
         _currentPid = targetPid;
+        // 聚合参考失败时，App 回退只允许这一个 PID 写入，避免多进程 FIFO 溢出。
+        _aecFallbackPid = targetPid;
 
         // ★ 暂停所有非活跃 PID 的 capturer，避免后台空转；只激活当前 PID
         foreach (var kv in _loopbackCache)
@@ -211,7 +217,8 @@ public class PipelineManager : IDisposable
             capturer = new LoopbackCapturer();
             capturer.Paused = false;
 
-            // 闭包捕获 pid，只有当前活跃 PID 的数据才喂入 mixer
+            // 闭包捕获 pid，只有当前活跃 PID 的数据才喂入 mixer；
+            // AEC App 回退参考只允许 _aecFallbackPid 对应的进程写入，其余进程由聚合参考覆盖。
             int pid = targetPid;
             capturer.SamplesAvailable += (_, args) =>
             {
@@ -219,9 +226,10 @@ public class PipelineManager : IDisposable
                 {
                     _mixer.FeedApp(args.Samples, args.Count);
                 }
-                // AEC 参考始终喂入（即使切到麦克风直通、_currentPid=0 不混入输出时），
-                // 因为设备级 loopback 可能失效，进程级是 USB 音箱等设备的唯一参考来源。
-                _aecReferences.FeedAppReference(args.Samples, args.Count);
+                if (_aecFallbackPid == pid)
+                {
+                    _aecReferences.FeedAppReference(args);
+                }
             };
 
             capturer.CaptureFailed += (_, msg) => CaptureFailed?.Invoke(this, msg);
@@ -257,7 +265,7 @@ public class PipelineManager : IDisposable
             _mixer.ResetMicProcessing();
             Serilog.Log.Information("StartAsync: 创建新 MicCapturer Mic={Mic}", micId);
             _micCapture = new MicCapturer();
-            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args.Samples, args.Count, args.Format);
+            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
             _micCapture.Start(micId);
             Serilog.Log.Information("StartAsync: MicCapturer Start 已调用");
         }
@@ -306,8 +314,11 @@ public class PipelineManager : IDisposable
             });
 
             _currentPid = 0;
-            foreach (var capturer in _loopbackCache.Values)
-                capturer.Paused = true;
+            // 直通模式没有选中进程；AEC 主参考由聚合 Process Loopback 提供。
+            // 保留 _aecFallbackPid 不变，让上一轮选中的进程继续给 App 回退兜底；其余缓存全部暂停。
+            int fallbackPid = _aecFallbackPid;
+            foreach (var kv in _loopbackCache)
+                kv.Value.Paused = kv.Key != fallbackPid;
 
             if (!reuseWriter) _mixer.Reset();
 
@@ -323,7 +334,7 @@ public class PipelineManager : IDisposable
             {
                 _mixer.ResetMicProcessing();
                 _micCapture = new MicCapturer();
-                _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args.Samples, args.Count, args.Format);
+                _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
                 _micCapture.Start(micId);
             }
             _aecReferences.SetEnabled(true); // 始终保持参考通道运行，AEC 后台持续适应
@@ -364,8 +375,9 @@ public class PipelineManager : IDisposable
         {
             // App 不再混入（用户停的是"发往 VB-Cable 的混音"），但 mic 继续喂以便监听麦克风
             _currentPid = 0;
-            foreach (var capturer in _loopbackCache.Values)
-                capturer.Paused = true;
+            int fallbackPid = _aecFallbackPid;
+            foreach (var kv in _loopbackCache)
+                kv.Value.Paused = kv.Key != fallbackPid;
             // ★ 监听已开 -> 确保监听输出链在跑（它现在自驱动混音引擎）
             //   Task.Run：EnsureStarted 内 lock(_sync) + 慢 COM，不能在 UI 线程同步调
             var mon = _monitor;
@@ -407,10 +419,11 @@ public class PipelineManager : IDisposable
     public void StopAppOnly()
     {
         _currentPid = 0;
-        bool aecActive = _mixer.EchoCancellationEnabled;
-        // ★ AEC 关闭时暂停所有 loopback；AEC 开启时保持运行（仅喂 AEC 参考，_currentPid=0 阻止混入输出）
-        foreach (var capturer in _loopbackCache.Values)
-            capturer.Paused = !aecActive;
+        // ★ loopback 始终保持运行（不管 AEC 开关），保证预适应参考信号不断。
+        // _currentPid=0 阻止混入输出；只保留 AEC 回退 PID 喂 App 参考，其余历史缓存暂停。
+        int fallbackPid = _aecFallbackPid;
+        foreach (var kv in _loopbackCache)
+            kv.Value.Paused = kv.Key != fallbackPid;
     }
 
     /// <summary>
@@ -423,6 +436,12 @@ public class PipelineManager : IDisposable
         await _gate.WaitAsync();
         try
         {
+            // 直通模式下选新音频源：更新 AEC 回退 PID，只让这一个进程的 loopback 喂 App 参考。
+            _aecFallbackPid = targetPid;
+            int fallbackPid = targetPid;
+            foreach (var kv in _loopbackCache)
+                kv.Value.Paused = kv.Key != fallbackPid;
+
             // 如果该 PID 还没有 capturer，创建一个
             if (!_loopbackCache.TryGetValue(targetPid, out var capturer))
             {
@@ -433,7 +452,8 @@ public class PipelineManager : IDisposable
                 {
                     if (_currentPid == pid)
                         _mixer.FeedApp(args.Samples, args.Count);
-                    _aecReferences.FeedAppReference(args.Samples, args.Count);
+                    if (_aecFallbackPid == pid)
+                        _aecReferences.FeedAppReference(args);
                 };
                 capturer.CaptureFailed += (_, msg) => CaptureFailed?.Invoke(this, msg);
                 _loopbackCache[targetPid] = capturer;
@@ -492,7 +512,7 @@ public class PipelineManager : IDisposable
                 _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
             _mixer.ResetMicProcessing();
             _micCapture = new MicCapturer();
-            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args.Samples, args.Count, args.Format);
+            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
             _micCapture.Start(micId);
         }
         _aecReferences.SetEnabled(_micCapture != null); // 有麦克风就保持参考运行，AEC 后台持续适应
@@ -554,6 +574,7 @@ public class PipelineManager : IDisposable
             Serilog.Log.Information("PipelineManager: 清理已退出进程 PID={Pid} 的 Loopback 会话", pid);
             try { _loopbackCache[pid].Dispose(); } catch { }
             _loopbackCache.Remove(pid);
+            if (_aecFallbackPid == pid) _aecFallbackPid = 0;
         }
     }
 
@@ -575,10 +596,12 @@ public class PipelineManager : IDisposable
         }
         _loopbackCache.Clear();
 
+        // ★ AEC 参考由 SystemRenderReferenceManager 内部聚合 Capturer 提供，
+        //   历史"每进程 AEC 参考缓存"已移除，这里只释放 _aecReferences 自身。
+        try { _aecReferences.Dispose(); } catch { }
+
         _micCapture?.Dispose();
         _micCapture = null;
-
-        try { _aecReferences.Dispose(); } catch { }
 
         // ★ 释放混音器持有的 AEC/RNNoise 原生状态，避免非托管内存泄漏
         try { _mixer.Dispose(); } catch { }
