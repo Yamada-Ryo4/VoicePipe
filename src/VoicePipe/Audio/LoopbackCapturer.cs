@@ -334,7 +334,7 @@ public class LoopbackCapturer : IDisposable
     private static IAudioClient ActivateProcessLoopbackClient(int pid, ProcessLoopbackCaptureMode captureMode)
     {
         // 构建激活参数结构体。Exclude 模式由 Windows 聚合所有非 VoicePipe 进程的 render stream，
-        // 不绑定任何物理播放端点，可作为 G20 等 endpoint loopback 不可用时的系统 AEC 主参考。
+        // 不绑定任何物理播放端点，可作为设备级 loopback 不可用时的系统 AEC 主参考。
         var activateParams = new AUDIOCLIENT_ACTIVATION_PARAMS
         {
             ActivationType       = AUDIOCLIENT_ACTIVATION_TYPE.PROCESS_LOOPBACK,

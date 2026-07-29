@@ -25,12 +25,15 @@ public partial class App : Application
         // ★ 先初始化 Serilog，再注册异常处理器。
         //   原顺序是先注册 handler 再初始化 Logger，若 OnStartup 极早期（handler 已注册、Logger 未赋值）抛异常，
         //   Log.Fatal 会写入默认的 SilentLogger（什么都不写），日志丢失。现在 Logger 先就绪，handler 才能正常记日志。
+        // ★ 日志文件名含启动时间序号（精确到秒），防止同日多次启动追加到同一文件导致取证困难。
+        string logStamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        string logPath = System.IO.Path.Combine(AppContext.BaseDirectory, "logs", $"voicepipe-{logStamp}.log");
         Log.Logger = new LoggerConfiguration()
             .MinimumLevel.Information()
             .WriteTo.File(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "logs", "voicepipe.log"),
-                rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 7,
+                logPath,
+                rollingInterval: RollingInterval.Infinite, // 文件名已含时间序号，不按天滚动
+                retainedFileCountLimit: 50,
                 flushToDiskInterval: TimeSpan.Zero, // ★ 每条日志立即 flush 到磁盘（卡死时也能看到最后一条）
                 shared: true) // ★ 允许日志控制台等其他进程同时读取
             .WriteTo.Sink(InMemoryLogSink.Instance)

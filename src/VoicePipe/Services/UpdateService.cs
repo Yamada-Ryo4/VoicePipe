@@ -117,9 +117,21 @@ public sealed class UpdateService
     {
         get
         {
-            var v = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-            return v == null ? "0.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+            var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+            return version == null ? "0.0.0" : FormatAssemblyVersion(version);
         }
+    }
+
+    /// <summary>
+    /// 格式化程序集版本：修订号为 0 时使用用户可见的三段版本；非 0 时保留第四段。
+    /// 这样既能显示发布版 1.2.53.0 为 1.2.53，也不会把历史 1.2.52.1 误报成 1.2.52。
+    /// </summary>
+    public static string FormatAssemblyVersion(Version version)
+    {
+        ArgumentNullException.ThrowIfNull(version);
+        return version.Revision > 0
+            ? $"{version.Major}.{version.Minor}.{version.Build}.{version.Revision}"
+            : $"{version.Major}.{version.Minor}.{version.Build}";
     }
 
     /// <summary>
@@ -159,7 +171,7 @@ public sealed class UpdateService
                 }
             }
 
-            bool available = CompareVersion(latest, local) > 0;
+            bool available = CompareVersions(latest, local) > 0;
             Serilog.Log.Information("UpdateService: 本地={Local} 远端={Latest} 有更新={Avail}", local, latest, available);
             return new UpdateCheckResult(available, local, latest, dl, htmlUrl, null);
         }
@@ -234,8 +246,8 @@ public sealed class UpdateService
         return string.IsNullOrEmpty(s) ? "0.0.0" : s;
     }
 
-    /// <summary>语义比较两个 "x.y.z"；a&gt;b 返回正，a&lt;b 返回负，相等返回 0。缺位按 0。</summary>
-    private static int CompareVersion(string a, string b)
+    /// <summary>语义比较两个版本；a&gt;b 返回正，a&lt;b 返回负，相等返回 0。缺位按 0。</summary>
+    public static int CompareVersions(string a, string b)
     {
         var pa = a.Split('.');
         var pb = b.Split('.');

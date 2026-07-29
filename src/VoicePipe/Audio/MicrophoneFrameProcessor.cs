@@ -15,6 +15,24 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     private readonly float[] _denoised = new float[FrameSize];
     private readonly float[] _previousDry = new float[FrameSize];
     private readonly AecClockSynchronizer _clockSynchronizer = new();
+    private readonly AecDelayStabilizer _delayStabilizer = new();
+    private readonly DoubleTalkDetector _doubleTalkDetector = new();
+    private readonly float[] _refMonoForDt = new float[FrameSize];
+    // 仅诊断：不参与 delay、AEC reset 或音频输出控制。
+    private readonly DelayedReferenceCorrelationAnalyzer _delayedCorrelationAnalyzer = new();
+    private readonly AecDelayMode _delayMode;
+    private long _lastDelayLogTick;
+    private bool _loggedFirstStableDelay;
+    private bool _loggedFirstAecFrame;
+    private int _coldStartAecFrameLogCount;
+    private int _coldStartStableDelayLogCount;
+    // ── 双讲诊断累积器：每帧累加三路平方和，10s 日志时算平均 RMS + ERLE ──
+    private long _lastDtDiagLogTick;
+    private long _lastCorrelationDiagLogTick;
+    private double _micSumSq;
+    private double _refSumSq;
+    private double _outSumSq;
+    private int _dtDiagFrameCount;
     private float[] _reference = new float[FrameSize];
     private float[] _pending = new float[FrameSize * 4];
     private int _inputCount;
@@ -32,6 +50,19 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     public bool EchoCancellationEnabled { get; set; }
     public bool EchoCancellationAvailable => _echoCanceller.Available;
     public IAecReferenceProvider? ReferenceProvider { get; set; }
+    internal AecDelayMode DelayMode => _delayMode;
+    internal AecDelaySnapshot DelaySnapshot => _delayStabilizer.Snapshot;
+    // 测试用：暴露冷启动日志状态，验证 generation 变化后日志被重新触发。
+    internal bool LoggedFirstAecFrame => _loggedFirstAecFrame;
+    internal bool LoggedFirstStableDelay => _loggedFirstStableDelay;
+    // 测试用：累计冷启动日志触发次数，验证 generation 变化后日志被重新触发（每 epoch 各 +1）。
+    internal int ColdStartAecFrameLogCount => _coldStartAecFrameLogCount;
+    internal int ColdStartStableDelayLogCount => _coldStartStableDelayLogCount;
+    // 测试用：双讲诊断累积器当前值，验证能量采集与 reset 清零。
+    internal int DoubleTalkDiagFrameCount => _dtDiagFrameCount;
+    internal double MicSumSq => _micSumSq;
+    internal double RefSumSq => _refSumSq;
+    internal double OutSumSq => _outSumSq;
 
     public MicrophoneFrameProcessor() : this(new RnnoiseFrameProcessor(), CreateEchoCanceller()) { }
 
@@ -61,10 +92,14 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         return new SpeexAecProcessor();
     }
 
-    internal MicrophoneFrameProcessor(IAudioFrameDenoiser denoiser, IAudioFrameEchoCanceller echoCanceller)
+    internal MicrophoneFrameProcessor(
+        IAudioFrameDenoiser denoiser,
+        IAudioFrameEchoCanceller echoCanceller,
+        AecDelayMode delayMode = AecDelayMode.NativeAuto)
     {
         _denoiser = denoiser;
         _echoCanceller = echoCanceller;
+        _delayMode = delayMode;
     }
 
     public void ProcessStereo48k(float[] buffer, int len)
@@ -141,6 +176,9 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         _clockSynchronizer.UpdateMicrophoneTiming(
             new AudioPacketTiming(devicePosition, qpcPosition100Ns, 0),
             timestampReliable);
+        // 麦克风 timestamp 本身不可靠时，本帧的 delay 估计无意义，清候选窗口（保留 Applied）。
+        if (!timestampReliable)
+            _delayStabilizer.InvalidateTiming();
     }
 
     private bool HasActiveProcessing()
@@ -198,39 +236,120 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         {
             _referenceGeneration = generationBeforeRead;
             if (generationAfterRead != generationBeforeRead)
-            {
-                _referenceGeneration = generationAfterRead;
-                _echoCanceller.Reset();
-            }
+                ResetEchoCancellerForGeneration(generationAfterRead);
         }
         else if (_referenceGeneration != generation)
         {
-            _referenceGeneration = generation;
-            _echoCanceller.Reset();
+            ResetEchoCancellerForGeneration(generation);
         }
 
         if (provider.TryGetLastPacketTiming(out var referenceTiming) &&
-            _clockSynchronizer.TryEstimateDelayMs(referenceTiming, out int delayMs))
+            _clockSynchronizer.TryEstimateDelayMs(referenceTiming, out int rawDelayMs))
         {
-            _echoCanceller.SetStreamDelayMs(delayMs);
+            // 注意：之前尝试在双讲时冻结 Applied（InvalidateTiming），但 DoubleTalkDetector
+            // 在 VRChat+视频场景下全程误判为双讲，导致 Applied 永远无法 bootstrap，SetDelay=0。
+            // 已回退：不再用双讲检测器冻结 delay。重锚水位异常仍是独立问题，
+            // 但它不能解释 FIFO/时序稳定时的低 ERLE；本轮仅采集相关性证据，不改此控制路径。
+            bool changed = _delayStabilizer.Observe(rawDelayMs, out int stableDelayMs);
+            if (_delayMode == AecDelayMode.Stabilized)
+            {
+                if (changed)
+                {
+                    _echoCanceller.SetStreamDelayMs(stableDelayMs);
+                    if (!_loggedFirstStableDelay)
+                    {
+                        _loggedFirstStableDelay = true;
+                        _coldStartStableDelayLogCount++;
+                        Serilog.Log.Information(
+                            "AEC延迟首次稳定: Applied={Delay} BootstrapFrames=7 Generation={Generation}",
+                            stableDelayMs, _referenceGeneration);
+                    }
+                }
+            }
+            else if (_delayMode == AecDelayMode.ObserveOnlyRaw)
+            {
+                // Phase A observe-only：仍把 raw delay 直接交给 AEC3，保留旧行为用于回归比较。
+                _echoCanceller.SetStreamDelayMs(rawDelayMs);
+            }
+            // NativeAuto：仍保留 QPC 观测快照，但不调用 SetStreamDelayMs。
+            // WebRTC AEC3 由内部 delay estimator 对齐 render/capture，避免持续注入未经声学验证的 QPC 差。
         }
+        else
+        {
+            // UpdateMicrophoneTiming() has already invalidated this completed frame when
+            // the microphone timestamp itself was unreliable. Only invalidate here when
+            // mic timing was valid but reference timing was absent/invalid.
+            if (_inputTimestampReliable)
+                _delayStabilizer.InvalidateTiming();
+        }
+        LogDelayIfDue();
+        LogDoubleTalkDiagIfDue();
+        LogDelayedCorrelationDiagIfDue();
 
         if (_echoCanceller.ReferenceChannels != channels)
             _echoCanceller.Configure(channels);
         if (!_echoCanceller.Available || _echoCanceller.ReferenceChannels != channels) return false;
 
         // 始终跑 AEC 适应（后台保持收敛），但只有开关开着时才使用输出
+        if (!_loggedFirstAecFrame)
+        {
+            _loggedFirstAecFrame = true;
+            _coldStartAecFrameLogCount++;
+            Serilog.Log.Information("AEC冷启动首帧: Generation={Generation} DelayMode={Mode}", _referenceGeneration, _delayMode);
+        }
         if (EchoCancellationEnabled)
         {
             _echoCanceller.ProcessFrame(_inputAccum, _reference, channels, _postAec);
+            CollectDoubleTalkDiagnostics(_inputAccum, _reference, _postAec, channels);
             return true;
         }
         else
         {
             // 后台空跑：喂同样的输入让滤波器持续适应，但丢弃输出
             _echoCanceller.ProcessFrame(_inputAccum, _reference, channels, _postAec);
+            CollectDoubleTalkDiagnostics(_inputAccum, _reference, _postAec, channels);
             return false; // 返回 false -> 上层直通麦克风（_inputAccum -> _postAec）
         }
+    }
+
+    /// <summary>
+    /// 参考源真正换代（切源或明确 discontinuity）时统一重置 AEC 相关状态。
+    /// 必须同时清 clockSynchronizer 和 delayStabilizer：WebRtcAecProcessor.Reset()
+    /// 会把 native _estimatedDelayMs 归零到 profile 默认值，若这里保留旧的
+    /// median/applied 候选，稳定器会以为 native 仍在旧延迟上，从而长时间不下发修正。
+    /// 短暂重缓冲（Rebuffering/HardUnderrun）不会走到这里——TryReadFrame 返回 false
+    /// 时本方法不被调用，AEC3 保留已收敛的滤波器状态。
+    /// </summary>
+    private void ResetEchoCancellerForGeneration(int generation)
+    {
+        _referenceGeneration = generation;
+        _clockSynchronizer.Reset();
+        // 重新应用当前帧的麦克风时序：Reset 清掉了 _hasMicrophoneTiming，
+        // 但本帧的 mic timestamp 已在 UpdateMicrophoneTiming 中设好且仍然有效。
+        // 若不重新应用，TryEstimateDelayMs 会因 _hasMicrophoneTiming=false 走 InvalidateTiming，
+        // 导致切源后第一帧被白白浪费为无效样本，延迟 bootstrap 多花一帧。
+        if (_inputTimestampReliable)
+            _clockSynchronizer.UpdateMicrophoneTiming(
+                new AudioPacketTiming(_inputDevicePosition, _inputQpcPosition100Ns, 0),
+                reliable: true);
+        _delayStabilizer.Reset();
+        _echoCanceller.Reset();
+        // ★ 冷启动日志 per-generation：generation 变化代表新 AEC epoch（切源/discontinuity），
+        //   上一 epoch 的"首次"日志不再适用，必须重置让新 epoch 的冷启动阶段重新可观测。
+        //   _lastDelayLogTick 清零让新 epoch 立即输出一次延迟状态。
+        _loggedFirstStableDelay = false;
+        _loggedFirstAecFrame = false;
+        _lastDelayLogTick = 0;
+        // 双讲诊断累积器随 epoch 重置，避免把旧 epoch 的能量统计混入新 epoch。
+        _lastDtDiagLogTick = 0;
+        _micSumSq = 0;
+        _refSumSq = 0;
+        _outSumSq = 0;
+        _dtDiagFrameCount = 0;
+        _delayedCorrelationAnalyzer.Reset();
+        _lastCorrelationDiagLogTick = 0;
+        // 双讲检测器随 epoch 重置，新 epoch 从零开始积累互相关统计。
+        _doubleTalkDetector.Reset();
     }
 
     private void EnsurePendingCapacity(int needed)
@@ -255,8 +374,135 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         Array.Clear(_denoised);
         Array.Clear(_previousDry);
         _clockSynchronizer.Reset();
+        _delayStabilizer.Reset();
         _denoiser.Reset();
         _echoCanceller.Reset();
+        // 同 ResetEchoCancellerForGeneration：Reset 也代表新 epoch（如切麦），冷启动日志状态必须重置。
+        _loggedFirstStableDelay = false;
+        _loggedFirstAecFrame = false;
+        _lastDelayLogTick = 0;
+        _lastDtDiagLogTick = 0;
+        _micSumSq = 0;
+        _refSumSq = 0;
+        _outSumSq = 0;
+        _dtDiagFrameCount = 0;
+        _delayedCorrelationAnalyzer.Reset();
+        _lastCorrelationDiagLogTick = 0;
+        _doubleTalkDetector.Reset();
+    }
+
+    private void LogDelayIfDue()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastDelayLogTick < 10_000) return;
+        _lastDelayLogTick = now;
+        AecDelaySnapshot snapshot = _delayStabilizer.Snapshot;
+        Serilog.Log.Information(
+            "AEC延迟: Mode={Mode} Raw={Raw} Median={Median} Applied={Applied} Samples={Samples} Invalid={Invalid}",
+            _delayMode,
+            snapshot.RawDelayMs,
+            snapshot.MedianDelayMs,
+            snapshot.AppliedDelayMs,
+            snapshot.ValidSamples,
+            snapshot.InvalidSamples);
+    }
+
+    /// <summary>
+    /// 双讲诊断：每 10s 输出近端/参考/AEC输出三路 RMS（dBFS）和 ERLE。
+    /// ERLE = MicRmsDb - OutRmsDb，收敛良好时 >15dB，双讲发散时下降。
+    /// 用 10s 窗口内所有帧的平均 RMS，避免单帧抖动。累积器在 reset/generation 变化时清零。
+    /// </summary>
+    private void LogDoubleTalkDiagIfDue()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastDtDiagLogTick < 10_000) return;
+        _lastDtDiagLogTick = now;
+        if (_dtDiagFrameCount == 0) return;
+
+        double micRms = Math.Sqrt(_micSumSq / _dtDiagFrameCount / FrameSize);
+        double refRms = Math.Sqrt(_refSumSq / _dtDiagFrameCount / FrameSize);
+        double outRms = Math.Sqrt(_outSumSq / _dtDiagFrameCount / FrameSize);
+
+        double micDb = RmsToDb(micRms);
+        double refDb = RmsToDb(refRms);
+        double outDb = RmsToDb(outRms);
+        double erleDb = micDb - outDb; // 正值=压制，越大越好
+        bool dt = micRms > 0.00316 && refRms > 0.00316;   // -50dBFS 双讲阈值
+        bool refActive = refRms > 0.001;                    // -60dBFS 参考活跃阈值
+
+        Serilog.Log.Information(
+            "AEC双讲诊断: MicRmsDb={MicDb:F1} RefRmsDb={RefDb:F1} OutRmsDb={OutDb:F1} ErleDb={Erle:F1} DtFlag={Dt} RefActive={RefActive} Frames={Frames}",
+            micDb, refDb, outDb, erleDb, dt, refActive, _dtDiagFrameCount);
+
+        _micSumSq = 0;
+        _refSumSq = 0;
+        _outSumSq = 0;
+        _dtDiagFrameCount = 0;
+    }
+
+    private static double RmsToDb(double rms)
+        => rms > 0 ? 20 * Math.Log10(rms) : -120.0;
+
+    /// <summary>
+    /// 每 10 秒记录一次被动相关性快照。该值只用于判断 AEC 参考是否能预测麦克风，
+    /// 不会写入 stream delay、重置 AEC 或改动任何音频样本。
+    /// </summary>
+    private void LogDelayedCorrelationDiagIfDue()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastCorrelationDiagLogTick < 10_000) return;
+        _lastCorrelationDiagLogTick = now;
+
+        DelayedReferenceCorrelationSnapshot correlation = _delayedCorrelationAnalyzer.Analyze();
+        AecDelaySnapshot delay = _delayStabilizer.Snapshot;
+        Serilog.Log.Information(
+            "AEC延迟相关诊断: Valid={Valid} BestLagMs={LagMs:F1} BestLagSamples={LagSamples} BestCorrelation={Correlation:F3} BestAbsoluteCorrelation={AbsoluteCorrelation:F3} RefRmsDb={RefDb:F1} MicRmsDb={MicDb:F1} Raw={Raw} Median={Median} Applied={Applied} Generation={Generation} Channels={Channels} AecEnabled={AecEnabled}",
+            correlation.Valid,
+            correlation.BestLagMs,
+            correlation.BestLagSamples,
+            correlation.BestCorrelation,
+            correlation.BestAbsoluteCorrelation,
+            correlation.ReferenceRmsDb,
+            correlation.MicrophoneRmsDb,
+            delay.RawDelayMs,
+            delay.MedianDelayMs,
+            delay.AppliedDelayMs,
+            _referenceGeneration,
+            ReferenceProvider?.ChannelCount ?? 0,
+            EchoCancellationEnabled);
+    }
+
+    /// <summary>
+    /// 累积一帧的近端/参考/AEC输出三路平方和，供 10s 窗口平均 RMS + ERLE 计算。
+    /// 参考下混逻辑与 WebRtcAecProcessor.ProcessFrame 内部一致（多通道求平均）。
+    /// mic 和 postAec 已是单声道 480 样本。
+    /// </summary>
+    private void CollectDoubleTalkDiagnostics(float[] mic, float[] referenceInterleaved, float[] postAec, int channels)
+    {
+        // 下混参考为单声道并更新双讲检测器（检测器需要单声道 float[480]）
+        for (int i = 0; i < FrameSize; i++)
+        {
+            float m = mic[i];
+            _micSumSq += m * m;
+
+            float r = 0;
+            for (int c = 0; c < channels; c++)
+                r += referenceInterleaved[i * channels + c];
+            r /= channels;
+            _refMonoForDt[i] = r;
+            _refSumSq += r * r;
+
+            float o = postAec[i];
+            _outSumSq += o * o;
+        }
+        _dtDiagFrameCount++;
+        // 仅收集证据：传入的是与 WebRTC 完全相同算术平均下混的 reference，
+        // 以及 AEC 前的麦克风帧；结果不反馈到任何处理控制路径。
+        _delayedCorrelationAnalyzer.PushFrame(_refMonoForDt, mic);
+
+        // 更新双讲检测器：用下混后的参考和麦克风单声道计算互相关。
+        // 当前仅用于诊断；不得将它用于冻结或修改 delay。
+        _doubleTalkDetector.Update(_refMonoForDt, mic);
     }
 
     public void Dispose()

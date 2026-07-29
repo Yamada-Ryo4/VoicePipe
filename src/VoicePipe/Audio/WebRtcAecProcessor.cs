@@ -42,6 +42,8 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
     private static extern int webrtc_apm_process_stream(IntPtr apm, IntPtr[] src, IntPtr inputConfig, IntPtr outputConfig, IntPtr[] dest);
 
     [DllImport(Lib)] private static extern void webrtc_apm_set_stream_delay_ms(IntPtr apm, int delay);
+    // 读取 AEC3 内部估计的 stream delay，诊断 AEC3 是否在跟踪外部设定的 delay。
+    [DllImport(Lib)] private static extern int webrtc_apm_stream_delay_ms(IntPtr apm);
 
     internal static WebRtcAecProfile DefaultProfile { get; } = new(
         EchoCancellerEnabled: true,
@@ -64,11 +66,28 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
     // 在 render/capture 时间戳尚未贯通前，不用单帧互相关覆盖该值。
     // 错误的动态延迟比交给 AEC3 内部对齐更容易破坏收敛。
     private int _estimatedDelayMs = DefaultProfile.StreamDelayMs;
+    // 只有调用者显式提供 delay 时才触发 native external-delay 路径。
+    // NativeAuto 保持 false，让 desktop AEC3 使用自己的 delay estimator。
+    private bool _externalDelayConfigured;
     private bool _disposed;
+
+    // ── 深度诊断累积器：每帧采集 native 调用结果 + 三路 RMS，10s 日志输出 ──
+    private long _lastDeepDiagLogTick;
+    private bool _loggedDeepDiagStart;
+    private int _lastRevRet;
+    private int _lastStrRet;
+    private int _lastSetDelay;
+    private bool _lastExternalDelayConfigured;
+    private int _lastNativeDelay;
+    private double _deepMicSumSq;
+    private double _deepRefSumSq;
+    private double _deepOutSumSq;
+    private int _deepDiagFrameCount;
 
     public bool Available { get; private set; }
     public int ReferenceChannels { get; private set; }
     internal WebRtcAecProfile Profile => DefaultProfile;
+    internal bool ExternalDelayConfigured => Volatile.Read(ref _externalDelayConfigured);
 
     public WebRtcAecProcessor()
     {
@@ -104,6 +123,7 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
     public void SetStreamDelayMs(int delayMs)
     {
         Volatile.Write(ref _estimatedDelayMs, Math.Clamp(delayMs, 0, 500));
+        Volatile.Write(ref _externalDelayConfigured, true);
     }
 
     public unsafe void ProcessFrame(float[] microphone, float[] referenceInterleaved, int referenceChannels, float[] output)
@@ -147,18 +167,30 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
                     _micPlanar[0] = (IntPtr)micPtr;
                     _outPlanar[0] = (IntPtr)outPtr;
 
-                    ThrowOnApmError(
-                        webrtc_apm_process_reverse_stream(_apm, _refPlanar, _reverseConfig, _reverseConfig, _refPlanar),
-                        "webrtc_apm_process_reverse_stream");
-                    // 该值只由 render/capture packet 的 WASAPI QPC 差计算；
-                    // 时间戳无效时保持 profile 默认值，绝不在实时线程追逐单帧相关峰。
-                    webrtc_apm_set_stream_delay_ms(_apm, _estimatedDelayMs);
-                    ThrowOnApmError(
-                        webrtc_apm_process_stream(_apm, _micPlanar, _captureConfig, _captureConfig, _outPlanar),
-                        "webrtc_apm_process_stream");
+                    int revRet = webrtc_apm_process_reverse_stream(_apm, _refPlanar, _reverseConfig, _reverseConfig, _refPlanar);
+                    ThrowOnApmError(revRet, "webrtc_apm_process_reverse_stream");
+                    // 仅在调用者显式提供 external delay 时进入 native external-delay 路径。
+                    // NativeAuto 不调用 SetStreamDelayMs，令 desktop AEC3 使用内部 estimator。
+                    bool externalDelayConfigured = Volatile.Read(ref _externalDelayConfigured);
+                    if (externalDelayConfigured)
+                        webrtc_apm_set_stream_delay_ms(_apm, _estimatedDelayMs);
+                    int strRet = webrtc_apm_process_stream(_apm, _micPlanar, _captureConfig, _captureConfig, _outPlanar);
+                    ThrowOnApmError(strRet, "webrtc_apm_process_stream");
+
+                    // 深度诊断采集：native 返回码 + 内部 delay + 三路 RMS
+                    _lastRevRet = revRet;
+                    _lastStrRet = strRet;
+                    _lastSetDelay = externalDelayConfigured ? _estimatedDelayMs : -1;
+                    _lastExternalDelayConfigured = externalDelayConfigured;
+                    // 深度诊断不得改变实时 AEC 可用性：缺失/不兼容的可选 getter 只记录回退值。
+                    _lastNativeDelay = ReadDiagnosticNativeDelay(
+                        () => webrtc_apm_stream_delay_ms(_apm),
+                        fallbackDelay: -1);
+                    CollectDeepDiagnostics();
                 }
 
                 Array.Copy(_outFloat, output, FrameSize);
+                LogDeepDiagIfDue();
             }
             catch (Exception ex)
             {
@@ -178,6 +210,14 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
             if (_disposed) return;
             Available = false;
             _estimatedDelayMs = DefaultProfile.StreamDelayMs;
+            _externalDelayConfigured = false;
+            // 深度诊断累积器随 Reset 清零，新 epoch 重新采集。
+            _lastDeepDiagLogTick = 0;
+            _loggedDeepDiagStart = false;
+            _deepMicSumSq = 0;
+            _deepRefSumSq = 0;
+            _deepOutSumSq = 0;
+            _deepDiagFrameCount = 0;
             if (!CreateAndConfigureApmLocked())
                 Serilog.Log.Warning("WebRtcAecProcessor: Reset 后初始化失败，AEC 已旁路");
         }
@@ -244,7 +284,8 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
             ThrowOnApmError(
                 webrtc_apm_process_reverse_stream(_apm, _refPlanar, _reverseConfig, _reverseConfig, _refPlanar),
                 "webrtc_apm_process_reverse_stream probe");
-            webrtc_apm_set_stream_delay_ms(_apm, DefaultProfile.StreamDelayMs);
+            // Probe 只验证 native render/capture 调用；不得注入 external delay，
+            // 否则新建 APM 会在 NativeAuto 启动前就被标记为 external-delay 路径。
             ThrowOnApmError(
                 webrtc_apm_process_stream(_apm, _micPlanar, _captureConfig, _captureConfig, _outPlanar),
                 "webrtc_apm_process_stream probe");
@@ -253,10 +294,82 @@ internal sealed class WebRtcAecProcessor : IAudioFrameEchoCanceller
 
     private static int ToNativeBool(bool value) => value ? 1 : 0;
 
+    /// <summary>
+    /// `webrtc_apm_stream_delay_ms` 只提供诊断回显，绝不能因可选 native export
+    /// 缺失或诊断调用失败而让正常 reverse/capture 处理被旁路。
+    /// </summary>
+    internal static int ReadDiagnosticNativeDelay(Func<int> readNativeDelay, int fallbackDelay)
+    {
+        try
+        {
+            return readNativeDelay();
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "WebRtcAecProcessor: 读取诊断 NativeDelay 失败，将省略该诊断值");
+            return fallbackDelay;
+        }
+    }
+
     private static void ThrowOnApmError(int result, string operation)
     {
         if (result != 0)
             throw new InvalidOperationException($"{operation} failed with {result}");
+    }
+
+    /// <summary>
+    /// 累积一帧的 mic/ref/out 三路平方和（用 _micFloat/_refFloat/_outFloat，即下混后喂入 native 的数据）。
+    /// 与 MicrophoneFrameProcessor 的 AEC双讲诊断 交叉验证：两者 RefRmsDb 应一致，
+    /// 不一致则说明 FIFO 到 native 之间有数据丢失。
+    /// </summary>
+    private void CollectDeepDiagnostics()
+    {
+        for (int i = 0; i < FrameSize; i++)
+        {
+            _deepMicSumSq += _micFloat[i] * _micFloat[i];
+            _deepRefSumSq += _refFloat[i] * _refFloat[i];
+            _deepOutSumSq += _outFloat[i] * _outFloat[i];
+        }
+        _deepDiagFrameCount++;
+    }
+
+    /// <summary>
+    /// 每 10s 输出 AEC3 深度诊断：native 返回码、external-delay 状态与三路 RMS + ERLE。
+    /// ERLE = MicRmsDb - OutRmsDb。NativeDelay 只是 native 保存的 stream delay 回显，
+    /// 不可解释为独立声学 delay；ExternalDelayConfigured=false 表示走 AEC3 内部 estimator。
+    /// </summary>
+    private void LogDeepDiagIfDue()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastDeepDiagLogTick < 10_000) return;
+        _lastDeepDiagLogTick = now;
+
+        if (!_loggedDeepDiagStart)
+        {
+            _loggedDeepDiagStart = true;
+            Serilog.Log.Information(
+                "AEC3深度诊断启动: ApmHandle=0x{Apm:X} CaptureConfig=0x{Cap:X} ReverseConfig=0x{Rev:X} SampleRate={Sr} FrameSize={Fs}",
+                _apm.ToInt64(), _captureConfig.ToInt64(), _reverseConfig.ToInt64(), AudioFormat.SampleRate, FrameSize);
+        }
+
+        if (_deepDiagFrameCount == 0) return;
+
+        double micRms = Math.Sqrt(_deepMicSumSq / _deepDiagFrameCount / FrameSize);
+        double refRms = Math.Sqrt(_deepRefSumSq / _deepDiagFrameCount / FrameSize);
+        double outRms = Math.Sqrt(_deepOutSumSq / _deepDiagFrameCount / FrameSize);
+        double micDb = micRms > 0 ? 20 * Math.Log10(micRms) : -120.0;
+        double refDb = refRms > 0 ? 20 * Math.Log10(refRms) : -120.0;
+        double outDb = outRms > 0 ? 20 * Math.Log10(outRms) : -120.0;
+        double erleDb = micDb - outDb;
+
+        Serilog.Log.Information(
+            "AEC3深度诊断: RevRet={RevRet} StrRet={StrRet} ExternalDelayConfigured={ExternalDelayConfigured} SetDelay={SetDelay} NativeDelay={NativeDelay} MicRmsDb={MicDb:F1} RefRmsDb={RefDb:F1} OutRmsDb={OutDb:F1} ErleDb={Erle:F1} Frames={Frames}",
+            _lastRevRet, _lastStrRet, _lastExternalDelayConfigured, _lastSetDelay, _lastNativeDelay, micDb, refDb, outDb, erleDb, _deepDiagFrameCount);
+
+        _deepMicSumSq = 0;
+        _deepRefSumSq = 0;
+        _deepOutSumSq = 0;
+        _deepDiagFrameCount = 0;
     }
 
     private void Cleanup()

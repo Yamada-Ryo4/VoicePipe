@@ -1,19 +1,5 @@
 namespace VoicePipe.Audio;
 
-internal readonly record struct RenderReferenceStats(
-    string DeviceId,
-    string DeviceName,
-    int BufferedSamples,
-    long OverrunSamples,
-    long UnderrunFrames,
-    long DriftDroppedSamples,
-    long DriftRepeatedSamples);
-
-internal readonly record struct AudioPacketTiming(
-    ulong DevicePosition,
-    ulong QpcPosition100Ns,
-    int FrameCount);
-
 /// <summary>一个播放端点的有界 48kHz 单声道参考 FIFO。</summary>
 /// <remarks>
 /// 当捕获时钟与管线时钟存在漂移时，FIFO 水位会缓慢偏离目标。旧实现直接 drop/repeat
@@ -25,19 +11,26 @@ internal sealed class RenderReferenceChannel
 {
     private const int DefaultCapacity = AudioFormat.SampleRate / 2; // 500ms
     private readonly int _capacity; // 可配置容量，默认 500ms
-    // 目标缓冲 50ms：WASAPI loopback 以 ~10ms 突发包到达，水位会在目标附近 ±10ms 抖动。
-    // 50ms 目标给突发抖动足够余量，不会每帧都触发 drift 修正。
-    internal const int TargetBufferedSamples = MicrophoneFrameProcessor.FrameSize * 5; // 50ms (2400 samples)
-    // 滞后带 20ms：只有水位偏离目标超过 20ms 才触发修正，避免突发抖动引起的震荡。
+    // 目标缓冲 100ms：读后保留 100ms reference 历史。100ms 只增加 AEC 参考历史年龄，
+    // 不增加 VB-Cable 麦克风输出延迟；实际年龄由读出帧 QPC 进入 stream_delay_ms 补偿。
+    internal const int TargetBufferedSamples = MicrophoneFrameProcessor.FrameSize * 10; // 100ms (4800 samples)
+    // readiness 阈值：100ms 保留水位 + 当前要读的 10ms 帧 = 110ms (5280 samples)
+    internal const int ReadyThresholdSamples = TargetBufferedSamples + MicrophoneFrameProcessor.FrameSize; // 110ms
+    // 滞后带 20ms：只有水位偏离目标超过 20ms 才触发 drift 修正，避免突发抖动引起的震荡。
     internal const int DriftHysteresisSamples = MicrophoneFrameProcessor.FrameSize * 2; // 20ms (960 samples)
+    private const int MinimumValidSourceSamples = MicrophoneFrameProcessor.FrameSize - 1; // 479
+    private const int MaximumValidSourceSamples = MicrophoneFrameProcessor.FrameSize + 1; // 481
     private readonly float[] _buffer;
     private readonly object _sync = new();
     private int _read;
     private int _write;
     private int _available;
-    private int _startupDelaySamples = TargetBufferedSamples;
-    private float _lastReadSample;
-    private bool _hasLastReadSample;
+    // 状态机：替代旧的 _startupDelaySamples 计数器。
+    // _isBuffering=true 时不消费数据，等待 FIFO 达到 ReadyThresholdSamples。
+    // _hasStarted 区分首次启动（StartupBuffering）和欠载后重缓冲（Rebuffering）。
+    private bool _isBuffering = true;
+    private bool _hasStarted;
+    private bool _pendingReadDiscontinuity;
     private long _lastWriteTick;
     private ulong _nextReadDevicePosition;
     private ulong _nextReadQpcPosition100Ns;
@@ -47,6 +40,38 @@ internal sealed class RenderReferenceChannel
     private bool _hasReliableReadTiming;
     private bool _lastReadFrameTimingReliable;
     private bool _lastWriteHadDiscontinuity;
+    private long _firstWriteTick;
+    /// <summary>
+    /// 当前 reference timeline epoch 的首个非空 packet 写入 tick。
+    /// 普通 packet 只在首次（_firstWriteTick==0）设置；explicit discontinuity packet 重设为新 epoch 起点。
+    /// 这样 manager 的 AEC参考首次就绪 日志中的 WaitFromFirstPacketMs 反映的是本 epoch 首包到就绪的时长，
+    /// 而不是 channel 创建后的永久首包时间。HardUnderrun/Rebuffering/ResetToLatestWindow 不重设，
+    /// 避免把短暂调度抖动误判为新 AEC epoch。
+    /// </summary>
+    internal long FirstWriteTick => Interlocked.Read(ref _firstWriteTick);
+
+    // ── Phase A 连续性诊断：累计值 + 10秒区间值 ──
+    // 累计值用于长时趋势和测试；区间值由 TakeIntervalStats() 取走并清零，
+    // 用于周期日志区分"正常时钟漂移"与"成簇断流"。
+    private long _hardUnderrunFrames;
+    private long _underrunEpisodes;
+    private long _currentConsecutiveUnavailableFrames;
+    private long _maxConsecutiveUnavailableFrames;
+    private long _maxPacketGapMs;
+    private long _discontinuities;
+    private long _trimmedSamples;
+    private ulong _lastReliablePacketEndQpc100Ns;
+
+    private long _intervalOverrunSamples;
+    private long _intervalUnderrunFrames;
+    private long _intervalDriftDroppedSamples;
+    private long _intervalDriftRepeatedSamples;
+    private long _intervalHardUnderrunFrames;
+    private long _intervalUnderrunEpisodes;
+    private long _intervalMaxConsecutiveUnavailableFrames;
+    private long _intervalMaxPacketGapMs;
+    private long _intervalDiscontinuities;
+    private long _intervalTrimmedSamples;
 
     public string DeviceId { get; }
     public string DeviceName { get; }
@@ -77,19 +102,66 @@ internal sealed class RenderReferenceChannel
         bool hasDiscontinuity = false)
     {
         if (count <= 0) return;
+        // 保存原始 count 用于 packet-duration 计算；下方 count 可能被 capacity 裁剪。
+        int originalCount = count;
         lock (_sync)
         {
-            Interlocked.Exchange(ref _lastWriteTick, Environment.TickCount64);
+            long nowTick = Environment.TickCount64;
+            Interlocked.Exchange(ref _lastWriteTick, nowTick);
             _lastWriteHadDiscontinuity |= hasDiscontinuity;
-            if (hasDiscontinuity) ClearQueuedDataLocked();
+            if (hasDiscontinuity)
+            {
+                _discontinuities++;
+                _intervalDiscontinuities++;
+                _lastReliablePacketEndQpc100Ns = 0;
+                ClearQueuedDataLocked();
+                _pendingReadDiscontinuity = true;
+                _isBuffering = true;
+                _hasStarted = true;
+                // 新 reference timeline epoch：重设首包 tick，使下游 first-ready 日志的
+                // WaitFromFirstPacketMs 反映本 epoch 而非 channel 创建以来的首包。
+                Interlocked.Exchange(ref _firstWriteTick, nowTick);
+            }
+            else
+            {
+                // 普通 packet 仅在首次（_firstWriteTick==0）设置 epoch 起点。
+                Interlocked.CompareExchange(ref _firstWriteTick, nowTick, 0);
+            }
+            // packet gap：只在可靠 packet 之间，按"上一 packet 末尾 -> 当前 packet 开头"
+            // 计算真实空洞。绝不用 packet-start 间距，否则每个正常 10ms packet 周期都会被
+            // 误记为 10ms gap。
+            if (timestampReliable)
+            {
+                if (_lastReliablePacketEndQpc100Ns != 0 &&
+                    qpcPosition100Ns > _lastReliablePacketEndQpc100Ns)
+                {
+                    long gapMs = (long)((qpcPosition100Ns - _lastReliablePacketEndQpc100Ns) / 10_000UL);
+                    _maxPacketGapMs = Math.Max(_maxPacketGapMs, gapMs);
+                    _intervalMaxPacketGapMs = Math.Max(_intervalMaxPacketGapMs, gapMs);
+                }
+
+                ulong packetDuration100Ns = (ulong)((long)originalCount * 10_000_000 / AudioFormat.SampleRate);
+                _lastReliablePacketEndQpc100Ns = qpcPosition100Ns + packetDuration100Ns;
+            }
+            else
+            {
+                _lastReliablePacketEndQpc100Ns = 0;
+            }
             _hasReliablePacketTiming = timestampReliable;
             if (timestampReliable)
             {
                 _lastPacketTiming = new AudioPacketTiming(devicePosition, qpcPosition100Ns, count);
-                if (_available == 0 || !_hasReliableReadTiming)
+                // ★ 重锚水位守卫：只在 _available 极端偏离 TargetBufferedSamples 时才跳过重锚。
+                //   正常漂移波动（479/481 修正导致 _available 在 3360-5760 间波动）不影响重锚精度，
+                //   因为 queuedDuration 仍然近似正确（±1 sample 误差可忽略）。
+                //   只有 packet gap 排空后突发填入（_available 接近 0 或远超 Target*1.5）时，
+                //   queuedDuration 才严重失真，需要跳过重锚防止 raw delay 跳变。
+                //   阈值：TargetBufferedSamples 的 50%-150%（2400-7200），远超正常漂移范围。
+                bool waterLevelExtreme = _available < TargetBufferedSamples / 2
+                                      || _available > TargetBufferedSamples * 3 / 2;
+                if (!waterLevelExtreme || !_hasReliableReadTiming)
                 {
-                    // 若前方仍有无时间戳样本，根据其数量反推 FIFO 头部时间；这样后续可靠 packet
-                    // 能重新建立整条排队时间线，而不是等到 FIFO 完全清空。
+                    // 水位正常或首次锚定时执行重锚。
                     _nextReadDevicePosition = devicePosition - (ulong)Math.Min(_available, (int)Math.Min(devicePosition, int.MaxValue));
                     long queued100Ns = (long)_available * 10_000_000 / AudioFormat.SampleRate;
                     _nextReadQpcPosition100Ns = qpcPosition100Ns > (ulong)queued100Ns
@@ -97,6 +169,8 @@ internal sealed class RenderReferenceChannel
                         : 0;
                     _hasReliableReadTiming = _nextReadQpcPosition100Ns != 0;
                 }
+                // 水位极端且已有可靠读头时间线时：跳过重锚，AdvanceReadTimingLocked 继续按名义 48000Hz 递推。
+                // 正常漂移范围内仍然每包重锚，防止单调漂移回归。
             }
             else
             {
@@ -107,17 +181,20 @@ internal sealed class RenderReferenceChannel
             {
                 start = count - _capacity;
                 OverrunSamples += start;
+                _intervalOverrunSamples += start;
                 count = _capacity;
                 AdvanceReadTimingLocked(start);
             }
             for (int i = 0; i < count; i++)
             {
-                _buffer[_write] = samples[start + i];
+                float sample = samples[start + i];
+                _buffer[_write] = sample;
                 _write = (_write + 1) % _capacity;
                 if (_available == _capacity)
                 {
                     _read = (_read + 1) % _capacity;
                     OverrunSamples++;
+                    _intervalOverrunSamples++;
                     AdvanceReadTimingLocked(1);
                 }
                 else
@@ -167,13 +244,91 @@ internal sealed class RenderReferenceChannel
                 OverrunSamples,
                 UnderrunFrames,
                 DriftDroppedSamples,
-                DriftRepeatedSamples);
+                DriftRepeatedSamples,
+                _hardUnderrunFrames,
+                _underrunEpisodes,
+                _maxConsecutiveUnavailableFrames,
+                _maxPacketGapMs,
+                _discontinuities,
+                _trimmedSamples);
         }
     }
 
     /// <summary>
+    /// 取走最近 10 秒的区间统计快照并清零区间计数器（累计值保留）。
+    /// 必须在同一个 _sync 锁内返回并清零，避免 manager 在多线程间用两个生命周期快照
+    /// 相减时出现竞态，也确保 MaxPacketGapMs 表示最近区间而不是生命周期峰值。
+    /// </summary>
+    internal RenderReferenceIntervalStats TakeIntervalStats()
+    {
+        lock (_sync)
+        {
+            var snapshot = new RenderReferenceIntervalStats(
+                DeviceId,
+                DeviceName,
+                _available,
+                _intervalOverrunSamples,
+                _intervalUnderrunFrames,
+                _intervalDriftDroppedSamples,
+                _intervalDriftRepeatedSamples,
+                _intervalHardUnderrunFrames,
+                _intervalUnderrunEpisodes,
+                _intervalMaxConsecutiveUnavailableFrames,
+                _intervalMaxPacketGapMs,
+                _intervalDiscontinuities,
+                _intervalTrimmedSamples);
+
+            _intervalOverrunSamples = 0;
+            _intervalUnderrunFrames = 0;
+            _intervalDriftDroppedSamples = 0;
+            _intervalDriftRepeatedSamples = 0;
+            _intervalHardUnderrunFrames = 0;
+            _intervalUnderrunEpisodes = 0;
+            _intervalMaxConsecutiveUnavailableFrames = 0;
+            _intervalMaxPacketGapMs = 0;
+            _intervalDiscontinuities = 0;
+            _intervalTrimmedSamples = 0;
+            return snapshot;
+        }
+    }
+
+    private void RecordHardUnderrunLocked()
+    {
+        _hardUnderrunFrames++;
+        _intervalHardUnderrunFrames++;
+    }
+
+    /// <summary>
+    /// 记录本帧 reference 是否"不可用"，并维护连续不可用帧数 / episode 计数。
+    /// Phase B：少于 479 个源样本时不消费、不合成伪参考，进入 HardUnderrun/Rebuffering；
+    /// 本方法只用于诊断分类（连续不可用帧数 / episode），不改变听感行为。
+    /// </summary>
+    private void RecordReferenceAvailabilityLocked(bool unavailable)
+    {
+        if (!unavailable)
+        {
+            _currentConsecutiveUnavailableFrames = 0;
+            return;
+        }
+
+        if (_currentConsecutiveUnavailableFrames == 0)
+        {
+            _underrunEpisodes++;
+            _intervalUnderrunEpisodes++;
+        }
+
+        _currentConsecutiveUnavailableFrames++;
+        _maxConsecutiveUnavailableFrames = Math.Max(
+            _maxConsecutiveUnavailableFrames,
+            _currentConsecutiveUnavailableFrames);
+        _intervalMaxConsecutiveUnavailableFrames = Math.Max(
+            _intervalMaxConsecutiveUnavailableFrames,
+            _currentConsecutiveUnavailableFrames);
+    }
+
+    /// <summary>
     /// 切换到该通道作为主参考前，丢弃长期未消费造成的旧积压，只保留最新窗口。
-    /// 同时恢复固定启动水位，避免切换瞬间把未知年龄的样本直接送入 AEC。
+    /// 同时进入 buffering 状态，等待重新达到 readiness 阈值后才恢复读取。
     /// </summary>
     internal void ResetToLatestWindow(int samplesToKeep)
     {
@@ -184,142 +339,148 @@ internal sealed class RenderReferenceChannel
             _read = (_read + drop) % _capacity;
             _available = keep;
             AdvanceReadTimingLocked(drop);
-            _startupDelaySamples = TargetBufferedSamples;
-            _lastReadSample = 0f;
-            _hasLastReadSample = false;
+            _trimmedSamples += drop;
+            _intervalTrimmedSamples += drop;
+            _isBuffering = true;
+            _hasStarted = true;
         }
     }
 
     public bool ReadFrame(float[] destination, int destinationOffset, int frameSize, int channelIndex, int channelCount)
+        => ReadFrameDetailed(destination, destinationOffset, frameSize, channelIndex, channelCount).IsReady;
+
+    /// <summary>
+    /// Phase B 状态机读取：只允许 479/480/481 个连续源样本生成 480 个输出。
+    /// 少于 479 时不消费残片、不生成伪参考，进入重缓冲。短重缓冲不 Reset AEC。
+    /// 只有明确 discontinuity 才增加 generation。
+    /// </summary>
+    internal RenderReferenceReadResult ReadFrameDetailed(
+        float[] destination,
+        int destinationOffset,
+        int frameSize,
+        int channelIndex,
+        int channelCount)
     {
-        bool hadAudio = false;
         lock (_sync)
         {
-            // 确定本帧的源样本数与目标样本数：
-            //   正常：sourceCount == frameSize，1:1 直读
-            //   过满（drift drop）：sourceCount == frameSize + 1，用线性插值从 481 个源样本
-            //     生成 480 个输出样本，平滑地多消耗 1 sample，不产生硬不连续
-            //   不足（drift repeat）：sourceCount == frameSize - 1，用线性插值从 479 个源样本
-            //     生成 480 个输出样本，平滑地少消耗 1 sample
-            int sourceCount = frameSize;
-            if (_startupDelaySamples <= 0)
+            ClearDestination(destination, destinationOffset, frameSize, channelIndex, channelCount);
+            _lastReadFrameTimingReliable = false;
+
+            if (_pendingReadDiscontinuity)
             {
-                int targetBeforeRead = TargetBufferedSamples + frameSize;
-                if (_available > targetBeforeRead + DriftHysteresisSamples)
-                {
-                    // 正常 drift drop：每帧多消耗 1 sample
-                    sourceCount = frameSize + 1;
-                    // 暴排：积压远超目标（超过 2 倍目标）时，按比例多消耗，快速排到目标水位。
-                    // 否则靠每帧 +1 排 10000+ 样本需要 100+ 秒，期间参考延迟严重错位。
-                    if (_available > TargetBufferedSamples * 2)
-                    {
-                        int excess = _available - TargetBufferedSamples;
-                        // 每帧多排 excess/100 个样本，约 100 帧（1秒）排完
-                        sourceCount = frameSize + Math.Max(1, excess / 100);
-                    }
-                }
-                else if (_available < targetBeforeRead - DriftHysteresisSamples &&
-                         _available >= frameSize - 1 && _hasLastReadSample)
-                    sourceCount = frameSize - 1;
+                _pendingReadDiscontinuity = false;
+                _isBuffering = true;
+                _hasStarted = true;
+                return new(RenderReferenceReadStatus.Discontinuity, 0, _available);
             }
 
-            // 实际可用的源样本数（不能超过 FIFO 存量）
-            int availableForRead = Math.Min(sourceCount, _available);
-            int samplesAvailableAtStart = _available;
-            _lastReadFrameTimingReliable = false;
-            if (_startupDelaySamples <= 0 && availableForRead > 0 && _hasReliableReadTiming)
+            if (_isBuffering)
+            {
+                if (_available < ReadyThresholdSamples)
+                {
+                    if (_hasStarted)
+                    {
+                        // 启动后水位类不可用帧：Rebuffering 计入 UnderrunFrames（启动期 StartupBuffering 不计）。
+                        // 语义层次：UnderrunFrames ⊇ HardUnderrunFrames；前者覆盖"等水位"，后者仅 <479 硬断流。
+                        UnderrunFrames++;
+                        _intervalUnderrunFrames++;
+                        RecordReferenceAvailabilityLocked(unavailable: true);
+                    }
+                    return new(
+                        _hasStarted ? RenderReferenceReadStatus.Rebuffering : RenderReferenceReadStatus.StartupBuffering,
+                        0,
+                        _available);
+                }
+
+                _isBuffering = false;
+                _hasStarted = true;
+            }
+
+            if (_available < MinimumValidSourceSamples)
+            {
+                _isBuffering = true;
+                RecordHardUnderrunLocked();
+                // HardUnderrun 也属于"启动后水位类不可用帧"，计入 UnderrunFrames（与 HardUnderrunFrames 并列）。
+                UnderrunFrames++;
+                _intervalUnderrunFrames++;
+                RecordReferenceAvailabilityLocked(unavailable: true);
+                return new(RenderReferenceReadStatus.HardUnderrun, 0, _available);
+            }
+
+            int sourceCount = frameSize;
+            if (_available > TargetBufferedSamples + DriftHysteresisSamples)
+                sourceCount = MaximumValidSourceSamples;
+            else if (_available < TargetBufferedSamples - DriftHysteresisSamples)
+                sourceCount = MinimumValidSourceSamples;
+
+            if (_hasReliableReadTiming)
             {
                 _lastReadFrameTiming = new AudioPacketTiming(
                     _nextReadDevicePosition,
                     _nextReadQpcPosition100Ns,
-                    availableForRead);
+                    frameSize);
                 _lastReadFrameTimingReliable = true;
             }
 
-            if (availableForRead <= 0)
+            WriteInterpolatedFrameLocked(
+                destination, destinationOffset, frameSize, channelIndex, channelCount, sourceCount);
+
+            if (sourceCount > frameSize)
             {
-                // 完全无数据：填零
-                for (int i = 0; i < frameSize; i++)
-                    destination[destinationOffset + i * channelCount + channelIndex] = 0f;
-                if (_startupDelaySamples <= 0 && samplesAvailableAtStart < sourceCount)
-                    UnderrunFrames++;
-                return false;
+                DriftDroppedSamples += sourceCount - frameSize;
+                _intervalDriftDroppedSamples += sourceCount - frameSize;
+            }
+            else if (sourceCount < frameSize)
+            {
+                DriftRepeatedSamples += frameSize - sourceCount;
+                _intervalDriftRepeatedSamples += frameSize - sourceCount;
             }
 
-            if (_startupDelaySamples > 0)
-            {
-                // 启动延迟：消耗 startupDelaySamples 个零，之后才开始真正读
-                // 与旧实现一致：startup 期间每个帧位置消费 1 个 startup slot
-                // 注意：startup 阶段 sourceCount 始终 == frameSize，不产生 drift 计数
-                int consumed = 0;
-                for (int i = 0; i < frameSize; i++)
-                {
-                    float sample = 0f;
-                    if (_startupDelaySamples > 0)
-                    {
-                        _startupDelaySamples--;
-                    }
-                    else if (consumed < availableForRead)
-                    {
-                        sample = ReadOneSampleLocked();
-                        consumed++;
-                        hadAudio = true;
-                    }
-                    else if (_hasLastReadSample)
-                    {
-                        sample = _lastReadSample;
-                        hadAudio = true;
-                    }
-                    destination[destinationOffset + i * channelCount + channelIndex] = sample;
-                }
-                if (_startupDelaySamples <= 0 && samplesAvailableAtStart < sourceCount)
-                    UnderrunFrames++;
-                return hadAudio;
-            }
-
-            // 仅在 interpolation 路径（startup 已结束、有数据）才统计 drift 计数，
-            // 避免把 startup 阶段的正常水位偏差误计入 drift。
-            // 按实际偏差样本数计，与 OverrunSamples/UnderrunFrames 单位一致。
-            int actualDiff = availableForRead - frameSize; // >0 drop, <0 repeat, 0 balanced
-            if (actualDiff > 0)  DriftDroppedSamples  += actualDiff;
-            else if (actualDiff < 0) DriftRepeatedSamples += -actualDiff;
-
-            // 正常 + drift：用线性插值从 availableForRead 个源样本生成 frameSize 个输出。
-            // 步长 = availableForRead / frameSize：
-            //   正常 = 1.0（精确直读）
-            //   drop = 481/480 ≈ 1.00208（平滑多消耗）
-            //   repeat = 479/480 ≈ 0.99792（平滑少消耗）
-            double step = (double)availableForRead / frameSize;
-            double sourcePos = 0.0;
-            // 预读源样本到局部数组，避免环形索引在插值循环里反复计算
-            // （frameSize 最多 480，局部数组开销可忽略）
-            Span<float> sourceBuf = stackalloc float[Math.Max(availableForRead, 1)];
-            for (int i = 0; i < availableForRead; i++)
-                sourceBuf[i] = ReadOneSampleLocked();
-            hadAudio = true;
-
-            for (int i = 0; i < frameSize; i++)
-            {
-                int leftIdx = (int)sourcePos;
-                double frac = sourcePos - leftIdx;
-                float sample;
-                if (leftIdx + 1 < availableForRead)
-                {
-                    sample = (float)(sourceBuf[leftIdx] + (sourceBuf[leftIdx + 1] - sourceBuf[leftIdx]) * frac);
-                }
-                else
-                {
-                    // 最后一个样本：无右邻居，直接用左值
-                    sample = sourceBuf[availableForRead - 1];
-                }
-                destination[destinationOffset + i * channelCount + channelIndex] = sample;
-                sourcePos += step;
-            }
-
-            if (samplesAvailableAtStart < sourceCount)
-                UnderrunFrames++;
+            RecordReferenceAvailabilityLocked(unavailable: false);
+            return new(RenderReferenceReadStatus.Ready, sourceCount, _available);
         }
-        return hadAudio;
+    }
+
+    /// <summary>
+    /// 从 sourceCount 个真实连续源样本线性插值生成 frameSize 个输出样本。
+    /// sourceCount 只允许 479、480 或 481。不再允许任意残片被拉伸成完整帧。
+    /// </summary>
+    private void WriteInterpolatedFrameLocked(
+        float[] destination,
+        int destinationOffset,
+        int frameSize,
+        int channelIndex,
+        int channelCount,
+        int sourceCount)
+    {
+        if (sourceCount is < MinimumValidSourceSamples or > MaximumValidSourceSamples)
+            throw new InvalidOperationException($"Unexpected reference source count: {sourceCount}");
+
+        Span<float> source = stackalloc float[MaximumValidSourceSamples];
+        for (int i = 0; i < sourceCount; i++)
+            source[i] = ReadOneSampleLocked();
+
+        double step = frameSize <= 1 ? 0d : (double)(sourceCount - 1) / (frameSize - 1);
+        for (int i = 0; i < frameSize; i++)
+        {
+            double position = i * step;
+            int left = Math.Min((int)position, sourceCount - 1);
+            int right = Math.Min(left + 1, sourceCount - 1);
+            float fraction = (float)(position - left);
+            float sample = source[left] + (source[right] - source[left]) * fraction;
+            destination[destinationOffset + i * channelCount + channelIndex] = sample;
+        }
+    }
+
+    private static void ClearDestination(
+        float[] destination,
+        int destinationOffset,
+        int frameSize,
+        int channelIndex,
+        int channelCount)
+    {
+        for (int i = 0; i < frameSize; i++)
+            destination[destinationOffset + i * channelCount + channelIndex] = 0f;
     }
 
     private float ReadOneSampleLocked()
@@ -328,8 +489,6 @@ internal sealed class RenderReferenceChannel
         _read = (_read + 1) % _capacity;
         _available--;
         AdvanceReadTimingLocked(1);
-        _lastReadSample = sample;
-        _hasLastReadSample = true;
         return sample;
     }
 
@@ -345,9 +504,6 @@ internal sealed class RenderReferenceChannel
         _read = 0;
         _write = 0;
         _available = 0;
-        _startupDelaySamples = TargetBufferedSamples;
-        _lastReadSample = 0f;
-        _hasLastReadSample = false;
         _hasReliableReadTiming = false;
         _lastReadFrameTimingReliable = false;
     }

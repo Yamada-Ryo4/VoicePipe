@@ -204,6 +204,9 @@ public class PipelineManager : IDisposable
         // 切换当前 PID（影响哪个 capturer 的数据会被喂入 mixer）
         _currentPid = targetPid;
         // 聚合参考失败时，App 回退只允许这一个 PID 写入，避免多进程 FIFO 溢出。
+        // 先让 manager 建立 authoritative PID/channel binding，再发布回调热路径的预过滤 PID。
+        // SwitchAppFallbackPid 不再代表实际 AEC 主源切换，generation 由 manager 选中非空主源时统一增加。
+        _aecReferences.SwitchAppFallbackPid(targetPid);
         _aecFallbackPid = targetPid;
 
         // ★ 暂停所有非活跃 PID 的 capturer，避免后台空转；只激活当前 PID
@@ -219,7 +222,10 @@ public class PipelineManager : IDisposable
 
             // 闭包捕获 pid，只有当前活跃 PID 的数据才喂入 mixer；
             // AEC App 回退参考只允许 _aecFallbackPid 对应的进程写入，其余进程由聚合参考覆盖。
+            // 每个 LoopbackCapturer 独占一份下混缓冲：切 PID 时旧/新回调可能短暂重叠，
+            // 绝不能复用 manager 级 scratch，否则旧回调会污染新 FIFO 的复制内容。
             int pid = targetPid;
+            float[] appFallbackMono = new float[4096];
             capturer.SamplesAvailable += (_, args) =>
             {
                 if (_currentPid == pid)
@@ -228,7 +234,9 @@ public class PipelineManager : IDisposable
                 }
                 if (_aecFallbackPid == pid)
                 {
-                    _aecReferences.FeedAppReference(args);
+                    int frames = args.Count / 2;
+                    if (frames > appFallbackMono.Length) appFallbackMono = new float[frames];
+                    _aecReferences.FeedAppReference(pid, appFallbackMono, args);
                 }
             };
 
@@ -437,6 +445,8 @@ public class PipelineManager : IDisposable
         try
         {
             // 直通模式下选新音频源：更新 AEC 回退 PID，只让这一个进程的 loopback 喂 App 参考。
+            // 先更新 manager 的 authoritative binding，再发布 callback 热路径预过滤 PID。
+            _aecReferences.SwitchAppFallbackPid(targetPid);
             _aecFallbackPid = targetPid;
             int fallbackPid = targetPid;
             foreach (var kv in _loopbackCache)
@@ -448,12 +458,18 @@ public class PipelineManager : IDisposable
                 capturer = new LoopbackCapturer();
                 capturer.Paused = false;
                 int pid = targetPid;
+                // 每个 capturer 独占下混缓冲，避免切 PID 时旧/新回调并发污染（同 StartAsync）。
+                float[] appFallbackMono = new float[4096];
                 capturer.SamplesAvailable += (_, args) =>
                 {
                     if (_currentPid == pid)
                         _mixer.FeedApp(args.Samples, args.Count);
                     if (_aecFallbackPid == pid)
-                        _aecReferences.FeedAppReference(args);
+                    {
+                        int frames = args.Count / 2;
+                        if (frames > appFallbackMono.Length) appFallbackMono = new float[frames];
+                        _aecReferences.FeedAppReference(pid, appFallbackMono, args);
+                    }
                 };
                 capturer.CaptureFailed += (_, msg) => CaptureFailed?.Invoke(this, msg);
                 _loopbackCache[targetPid] = capturer;
