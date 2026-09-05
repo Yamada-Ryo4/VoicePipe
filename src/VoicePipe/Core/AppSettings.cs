@@ -22,6 +22,8 @@ public class AppSettings
     public float  NoiseGateThreshold { get; set; } = 0.02f; // Req 4.7 linear amplitude (~ -34 dBFS)
     public float  DenoiseStrength    { get; set; } = 0.85f; // 降噪干湿混合比 0~1（1=最彻底，0=纯原声）。默认 0.85 缓解人声发空
     public bool   EchoCancellationEnabled { get; set; } = false; // 自动捕获真实播放端点，仅对选中麦克风做 AEC
+    public string AecReferenceDeviceId { get; set; } = ""; // 空=系统默认播放端点
+    public bool   AllowAggregateAecReference { get; set; } = false; // 聚合系统参考会包含无关播放，仅显式选择时启用
 
     // 本地监听（耳机回放）：主开关 + 两个子开关。默认全关。
     public bool   MonitorEnabled     { get; set; } = false; // 监听主开关
@@ -89,34 +91,66 @@ public class AppSettings
 
     public void Save() => Save(FilePath);
 
+    private static string BackupPath(string path) => path + ".bak";
+
     /// <summary>
-    /// Path-based load overload (testable). Returns defaults on any read/parse failure.
+    /// Path-based load overload (testable). If the primary file is unreadable, restores the
+    /// last known-good backup rather than silently discarding the user's settings.
     /// </summary>
     internal static AppSettings Load(string path)
     {
-        try
+        if (TryLoad(path, out var settings)) return settings;
+
+        string backup = BackupPath(path);
+        if (TryLoad(backup, out settings))
         {
-            if (File.Exists(path))
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new();
+            Serilog.Log.Warning("Settings file {Path} was invalid; recovered from backup {Backup}", path, backup);
+            return settings;
         }
-        catch { }
+
         return new();
     }
 
+    private static bool TryLoad(string path, out AppSettings settings)
+    {
+        settings = new();
+        try
+        {
+            if (!File.Exists(path)) return false;
+            settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "Failed to load settings from {Path}", path);
+            return false;
+        }
+    }
+
     /// <summary>
-    /// Path-based save overload (testable). On write failure the exception is logged via
-    /// Serilog and the in-memory values are left intact — no data loss in the running session.
+    /// Path-based save overload (testable). Writes a sibling temporary file, then atomically
+    /// replaces the primary file while retaining a last-known-good backup.
     /// </summary>
     internal void Save(string path)
     {
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(path, JsonSerializer.Serialize(this,
+            string? directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+            File.WriteAllText(temp, JsonSerializer.Serialize(this,
                 new JsonSerializerOptions { WriteIndented = true }));
+
+            if (File.Exists(path))
+                File.Replace(temp, path, BackupPath(path), ignoreMetadataErrors: true);
+            else
+                File.Move(temp, path);
         }
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "Failed to save settings to {Path}; keeping in-memory values", path);
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
         }
     }
 }

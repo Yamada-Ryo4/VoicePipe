@@ -24,6 +24,7 @@ public partial class MainWindow : Window
     private readonly HotkeyManager _hotkeys = new();
     private readonly AutoStartService _autoStart = new();
     private bool _realExit; // 托盘"退出"或 MinimizeToTray=false 时为 true，允许真正关闭
+    private bool _cleanupStarted;
 
     public MainWindow()
     {
@@ -145,7 +146,9 @@ public partial class MainWindow : Window
     /// </summary>
     private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (!_realExit && Core.AppSettings.Current.MinimizeToTray)
+        // Application.Shutdown ignores a Closing cancellation, so an explicit shutdown must
+        // enter cleanup even when the usual close-to-tray preference is enabled.
+        if (!_realExit && !App.IsShutdownRequested && Core.AppSettings.Current.MinimizeToTray)
         {
             e.Cancel = true;
             Hide();
@@ -153,8 +156,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        BeginExitCleanup();
+    }
 
-        // 完整清理：注销热键、清理管线、释放托盘
+    private void BeginExitCleanup()
+    {
+        if (_cleanupStarted) return;
+        _cleanupStarted = true;
         Serilog.Log.Information("应用退出，开始清理");
         try { _hotkeys.HotkeyPressed -= OnHotkeyPressed; _hotkeys.Dispose(); } catch { }
         if (DataContext is ViewModels.MainViewModel vm)
@@ -164,8 +172,10 @@ public partial class MainWindow : Window
         _consoleWindow?.Close();
         try { TrayIcon?.Dispose(); } catch { }
 
-        // OnExplicitShutdown 下需要显式退出
-        Application.Current.Shutdown();
+        // Calling Shutdown from a normal Close is idempotent. WPF does not cancel Shutdown
+        // through Closing; the guard only prevents cleanup from running twice.
+        if (!App.IsShutdownRequested)
+            App.RequestShutdown();
     }
 
     /// <summary>

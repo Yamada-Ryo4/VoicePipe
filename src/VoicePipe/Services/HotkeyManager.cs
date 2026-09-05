@@ -154,9 +154,11 @@ public sealed class HotkeyManager : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
 
+        // Unregister while this instance is still operational; UnregisterAll deliberately
+        // no-ops after disposal so the OS registrations must be released first.
         UnregisterAll();
+        _disposed = true;
 
         if (_source != null)
         {

@@ -1,0 +1,80 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace VoicePipe.Tests;
+
+public sealed class FormalReleaseBaselineTests
+{
+    private static readonly string[] AudioSourcePaths =
+    {
+        "AecClockSynchronizer.cs", "AecDelayStabilizer.cs", "AecDiagnostics.cs",
+        "AecOutputTransition.cs", "AecReferenceSourceSelector.cs", "AggregateCaptureLifecycle.cs",
+        "AudioFormat.cs", "AudioLifecycleGate.cs", "AudioMixEngine.cs",
+        "CrossCorrelationDelayEstimator.cs", "DelayedReferenceCorrelationAnalyzer.cs", "DoubleTalkDetector.cs",
+        "EndpointMetadataReader.cs", "LoopbackCapturer.cs", "MicCapturer.cs", "MicrophoneFrameProcessor.cs",
+        "MonitorOutput.cs", "NoiseGate.cs", "PeakMonitor.cs", "ProcessEnumerator.cs",
+        "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs", "RenderReferenceModels.cs", "RingBuffer.cs",
+        "RnnoiseFrameProcessor.cs", "SpectrumAnalyzer.cs", "SpeexAecProcessor.cs", "StreamingLinearResampler.cs",
+        "SystemRenderReferenceManager.cs", "TimestampedWasapiCapture.cs", "VirtualMicWriter.cs",
+        "WaveformAnalyzer.cs", "WebRtcAecProcessor.cs"
+    };
+
+    [Fact]
+    public void AudioSourcesMatchPublicBaselineManifest()
+    {
+        string root = FindRepositoryRoot();
+        string manifestPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "audio-source-baseline-hashes.json");
+        if (!File.Exists(manifestPath))
+            manifestPath = Path.Combine(root, "tests", "VoicePipe.Tests", "Fixtures", "audio-source-baseline-hashes.json");
+
+        Assert.True(File.Exists(manifestPath), $"Public Audio baseline manifest not found: {manifestPath}");
+        var manifest = JsonSerializer.Deserialize<PublicBaselineManifest>(File.ReadAllText(manifestPath),
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        Assert.NotNull(manifest);
+        Assert.Equal("1.2.54", manifest!.Baseline);
+
+        foreach (string fileName in AudioSourcePaths)
+        {
+            Assert.True(manifest.Files.TryGetValue(fileName, out string? expectedHash), $"Manifest lacks Audio/{fileName}");
+            string sourcePath = Path.Combine(root, "src", "VoicePipe", "Audio", fileName);
+            Assert.True(File.Exists(sourcePath), $"Audio source missing: {sourcePath}");
+            string text = File.ReadAllText(sourcePath, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            text = text.Replace("\r\n", "\n").Replace("\r", "\n");
+            string actualHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+            Assert.Equal(expectedHash, actualHash);
+        }
+    }
+
+    [Fact]
+    public void WithdrawnAudioExperimentsAreAbsentFromMainSourcesAndVersionIs155()
+    {
+        string root = FindRepositoryRoot();
+        string sourceRoot = Path.Combine(root, "src", "VoicePipe");
+        var sourceFiles = Directory.EnumerateFiles(sourceRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !path.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
+                        && !path.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar));
+        string source = string.Join("\n", sourceFiles.Select(File.ReadAllText));
+        Assert.DoesNotContain("MatchedNearEndPath", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("AudioDiagnosticDemand", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("DiagnosticLogCadence", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("BackgroundWorkPolicy", source, StringComparison.Ordinal);
+
+        string project = File.ReadAllText(Path.Combine(sourceRoot, "VoicePipe.csproj"));
+        Assert.Contains("<Version>1.2.55</Version>", project, StringComparison.Ordinal);
+        Assert.Contains("<AssemblyVersion>1.2.55.0</AssemblyVersion>", project, StringComparison.Ordinal);
+        Assert.Contains("<FileVersion>1.2.55.0</FileVersion>", project, StringComparison.Ordinal);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
+            if (File.Exists(Path.Combine(directory.FullName, "src", "VoicePipe", "VoicePipe.csproj")))
+                return directory.FullName;
+        throw new DirectoryNotFoundException("Could not locate repository root from test output directory.");
+    }
+
+    private sealed record PublicBaselineManifest(string Baseline, Dictionary<string, string> Files);
+}

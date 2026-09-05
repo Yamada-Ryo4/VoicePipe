@@ -10,6 +10,16 @@ public partial class App : Application
 {
     // ★ 单实例互斥锁：防止更新安装 / 开机自启时同时跑多个 VoicePipe
     private static Mutex? _singleInstanceMutex;
+    private static int _shutdownRequested;
+
+    /// <summary>Requests the single explicit exit path used by updates and other non-window exits.</summary>
+    public static void RequestShutdown(int exitCode = 0)
+    {
+        Interlocked.Exchange(ref _shutdownRequested, 1);
+        Current?.Shutdown(exitCode);
+    }
+
+    public static bool IsShutdownRequested => Volatile.Read(ref _shutdownRequested) != 0;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -69,17 +79,9 @@ public partial class App : Application
         // 由 MainWindow 的关闭处理负责（任务 9.2 / 9.3）。下面的启动错误路径必须显式调用 Shutdown，
         // 否则进程会在没有窗口的情况下挂起。
 
-        // 依赖检查
-        var status = DependencyChecker.Check();
-        if (!status.WindowsOk)
-        {
-            MessageBox.Show(
-                $"VoicePipe 需要 Windows 10 Build 19041+ (20H1)\n\n当前: {status.WindowsVersion}",
-                "系统版本不兼容", MessageBoxButton.OK, MessageBoxImage.Error);
-            // 依赖检查失败：显式关闭（OnExplicitShutdown 下必须）
-            Shutdown(1);
-            return;
-        }
+        // Record basic prerequisites only. Optional process loopback and AEC reference
+        // capabilities are determined by their native runtime calls when the user starts audio.
+        _ = DependencyChecker.Check();
 
         try
         {

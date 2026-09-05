@@ -15,6 +15,9 @@ public class VirtualMicWriter : IDisposable
     private WasapiOut? _wasapiOut;
     private MMDevice? _device;
     private bool _disposed;
+    private volatile bool _playbackFailed;
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public event EventHandler<Exception?>? PlaybackStopped;
 
     public static readonly WaveFormat OutputFormat =
         WaveFormat.CreateIeeeFloatWaveFormat(AudioFormat.SampleRate, AudioFormat.Channels);
@@ -52,8 +55,9 @@ public class VirtualMicWriter : IDisposable
             _device = FindCableInputDevice(logFound: true);
             if (_device == null)
             {
-                Serilog.Log.Warning("VirtualMicWriter: 未找到 CABLE Input，将无法输出虚拟麦克风信号。");
-                return;
+                const string message = "VirtualMicWriter: 未找到 CABLE Input，无法输出虚拟麦克风信号。";
+                Serilog.Log.Warning(message);
+                throw new InvalidOperationException(message);
             }
 
             // 使用 WasapiOut 并指定具体的 MMDevice，防止输出被路由到默认扬声器
@@ -64,6 +68,8 @@ public class VirtualMicWriter : IDisposable
                 10); // 10ms 超低延迟
                 
             _wasapiOut.Init(mixEngine);
+            _wasapiOut.PlaybackStopped += OnPlaybackStopped;
+            _playbackFailed = false;
             _wasapiOut.Play();
             Serilog.Log.Information("VirtualMicWriter: WASAPI 初始化完成 设备={Name} 格式={Rate}Hz/{Ch}ch/Float32",
                 _device.FriendlyName, OutputFormat.SampleRate, OutputFormat.Channels);
@@ -158,18 +164,34 @@ public class VirtualMicWriter : IDisposable
     /// 当前 Writer 是否仍在运行（有活动的 WasapiOut 实例）。
     /// PipelineManager 据此判断启动新管线时是否能复用现有 Writer，避免无谓拆建。
     /// </summary>
-    public bool IsAlive => _wasapiOut != null && !_disposed;
+    public bool IsAlive => _wasapiOut != null && !_disposed && !_playbackFailed &&
+                           _wasapiOut.PlaybackState == PlaybackState.Playing;
+
+    private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception != null)
+        {
+            _playbackFailed = true;
+            Serilog.Log.Error(e.Exception, "VirtualMicWriter: playback stopped unexpectedly");
+        }
+        _stopped.TrySetResult();
+        PlaybackStopped?.Invoke(this, e.Exception);
+    }
+
+    public Task StopAsync() => Task.Run(Stop);
 
     public void Stop()
     {
+        var output = _wasapiOut;
+        _wasapiOut = null; // revoke health/ownership before potentially slow native shutdown
         try
         {
-            _wasapiOut?.Stop();
-            _wasapiOut?.Dispose();
+            if (output != null) output.PlaybackStopped -= OnPlaybackStopped;
+            output?.Stop();
+            output?.Dispose();
         }
         catch { }
-        _wasapiOut = null;
-        
+        finally { _stopped.TrySetResult(); }
         _device?.Dispose();
         _device = null;
     }

@@ -5,7 +5,7 @@
 ; ══════════════════════════════════════════════════════════════════
 
 #define AppName      "VoicePipe"
-#define AppVersion   "1.2.53"
+#define AppVersion   "1.2.55"
 #define AppPublisher "Yamada Ryo"
 #define AppExeName   "VoicePipe.exe"
 #define AppId        "{{B4F2A3C1-E71D-4B8A-9D5F-A1C23E45F678}"
@@ -38,8 +38,9 @@ SolidCompression=yes
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 
-; Windows 10 Build 19041+ (20H1) — Per-Process Loopback 最低要求
+; 应用最低平台；进程回环能力以实际 API 调用结果为准。
 MinVersion=10.0.19041
+ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 ; 卸载信息

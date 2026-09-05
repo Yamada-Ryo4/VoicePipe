@@ -22,7 +22,7 @@ VoicePipe 是一款适用于 Windows 的轻量级、高性能音频路由与混�
 
 ## ⬇️ 下载与使用
 
-- **直接下载**: [VoicePipeSetup.exe](https://github.com/Yamada-Ryo4/VoicePipe/releases/download/v1.2.53/VoicePipeSetup.exe) (包含运行环境及虚拟声卡驱动，双击一键安装)
+- **直接下载**: [VoicePipeSetup.exe](https://github.com/Yamada-Ryo4/VoicePipe/releases/download/v1.2.55/VoicePipeSetup.exe) (包含运行环境及虚拟声卡驱动，双击一键安装)
 - **使用方法**:
   1. 安装后打开 VoicePipe。
   2. 在顶部下拉菜单选择你想捕获声音的应用程序（如：某个游戏或音乐播放器）。

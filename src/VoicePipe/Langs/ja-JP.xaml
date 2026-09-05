@@ -40,7 +40,12 @@
     <sys:String x:Key="StrNoiseGateThreshold">しきい値</sys:String>
     <sys:String x:Key="StrDenoiseStrength">強度</sys:String>
     <sys:String x:Key="StrEchoCancellation">スピーカーのエコーを除去</sys:String>
-    <sys:String x:Key="StrEchoCancellationTooltip">実際のすべての再生デバイスを自動監視し、選択したマイクに回り込んだスピーカー音だけを除去します。マイクのパススルー中も動作し、参照音声を出力へ混ぜません。</sys:String>
+    <sys:String x:Key="StrEchoCancellationTooltip">選択した再生デバイスからマイクへ回り込む音だけを除去し、参照音声は出力へ混ぜません。</sys:String>
+    <sys:String x:Key="StrAecStatus">AEC 状態</sys:String>
+    <sys:String x:Key="StrAecBackend">AEC バックエンド</sys:String>
+    <sys:String x:Key="StrAecReferenceDevice">AEC 参照再生デバイス</sys:String>
+    <sys:String x:Key="StrAecAllowAggregate">広域システム参照を使用（上級）</sys:String>
+    <sys:String x:Key="StrAecAllowAggregateTooltip">無関係な再生経路を含むことがあります。実際のスピーカーを優先してください。</sys:String>
     <sys:String x:Key="StrMonitor">ローカルモニター</sys:String>
     <sys:String x:Key="StrMonitorEnable">モニターを有効化</sys:String>
     <sys:String x:Key="StrMonitorApp">アプリ音声をモニター</sys:String>

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using Microsoft.Win32;
 
 namespace VoicePipe.Services;
@@ -32,6 +33,22 @@ public sealed class AutoStartService
         }
     }
 
+    /// <summary>Extracts the executable token from a Windows Run command line.</summary>
+    internal static string? ExtractExecutablePath(string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine)) return null;
+
+        string value = commandLine.TrimStart();
+        if (value[0] == '"')
+        {
+            int closingQuote = value.IndexOf('"', 1);
+            return closingQuote > 1 ? value.Substring(1, closingQuote - 1) : null;
+        }
+
+        int whitespace = value.IndexOfAny([' ', '\t']);
+        return whitespace >= 0 ? value.Substring(0, whitespace) : value;
+    }
+
     /// <summary>
     /// 读取 HKCU Run 项下的 VoicePipe 值，并与当前 exe 路径比较。
     /// 仅当注册表中存在该值且指向当前可执行文件时返回 true。
@@ -46,12 +63,9 @@ public sealed class AutoStartService
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
             if (key?.GetValue(ValueName) is not string stored) return false;
 
-            // 存储形式带引号（"<exePath>" --boot），比较前去除引号和参数。
-            string normalized = stored.Trim().Trim('"');
-            // 只比较 exe 路径部分（可能有 --boot 参数后缀）
-            int spaceIdx = normalized.IndexOf(' ');
-            if (spaceIdx >= 0) normalized = normalized.Substring(0, spaceIdx);
-            return string.Equals(normalized, exePath, StringComparison.OrdinalIgnoreCase);
+            string? storedPath = ExtractExecutablePath(stored);
+            if (string.IsNullOrEmpty(storedPath)) return false;
+            return string.Equals(Path.GetFullPath(storedPath), Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex)
         {

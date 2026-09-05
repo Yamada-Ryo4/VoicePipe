@@ -109,6 +109,10 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private float _noiseGateThreshold;
     [ObservableProperty] private float _denoiseStrength;
     [ObservableProperty] private bool _echoCancellationEnabled;
+    [ObservableProperty] private MonitorDeviceItem? _selectedAecReferenceDevice;
+    [ObservableProperty] private bool _allowAggregateAecReference;
+    [ObservableProperty] private string _echoCancellationStatus = "Disabled";
+    [ObservableProperty] private string _echoCancellationBackend = "";
 
     // 本地监听（耳机回放）：主开关 + 两个子开关
     [ObservableProperty] private bool _monitorEnabled;
@@ -204,6 +208,9 @@ public partial class MainViewModel : ObservableObject
         _pipeline.NoiseGateThreshold = _settings.NoiseGateThreshold;
         _pipeline.DenoiseStrength = _settings.DenoiseStrength;
         _pipeline.EchoCancellationEnabled = _settings.EchoCancellationEnabled;
+        _pipeline.AecReferenceDeviceId = _settings.AecReferenceDeviceId;
+        _pipeline.AllowAggregateAecReference = _settings.AllowAggregateAecReference;
+        AllowAggregateAecReference = _settings.AllowAggregateAecReference;
 
         // 应用持久化的本地监听设置（默认全关；监听输出链在管线启动时按主开关启动）
         _pipeline.MonitorApp = _settings.MonitorApp;
@@ -374,6 +381,13 @@ public partial class MainViewModel : ObservableObject
         if (SelectedMonitorDevice == null)
             SelectedMonitorDevice = MonitorDevices.FirstOrDefault(d => d.Id == _settings.MonitorDeviceId)
                                     ?? MonitorDevices.FirstOrDefault();
+        if (SelectedAecReferenceDevice == null)
+            SelectedAecReferenceDevice = MonitorDevices.FirstOrDefault(d => d.Id == _settings.AecReferenceDeviceId)
+                                         ?? MonitorDevices.FirstOrDefault();
+
+        // These are actual pipeline health signals, separate from the user's enabled intent.
+        EchoCancellationStatus = _pipeline.EchoCancellationStatus;
+        EchoCancellationBackend = _pipeline.EchoCancellationBackend;
 
         TryAutoStartPipeline();
         }
@@ -659,6 +673,7 @@ public partial class MainViewModel : ObservableObject
         NoiseGateThreshold = _settings.NoiseGateThreshold;
         DenoiseStrength = _settings.DenoiseStrength;
         EchoCancellationEnabled = _settings.EchoCancellationEnabled;
+        AllowAggregateAecReference = _settings.AllowAggregateAecReference;
         MonitorEnabled = _settings.MonitorEnabled;
         MonitorApp = _settings.MonitorApp;
         MonitorMic = _settings.MonitorMic;
@@ -735,6 +750,24 @@ public partial class MainViewModel : ObservableObject
         _pipeline.EchoCancellationEnabled = value;
         _settings.EchoCancellationEnabled = value;
         if (!_settingsLoading) Serilog.Log.Information("消除扬声器回声: {State}", value ? "开" : "关");
+        PersistSettings();
+    }
+
+    partial void OnSelectedAecReferenceDeviceChanged(MonitorDeviceItem? value)
+    {
+        if (value == null) return;
+        _pipeline.AecReferenceDeviceId = value.Id;
+        _settings.AecReferenceDeviceId = value.Id;
+        if (!_settingsLoading)
+            Serilog.Log.Information("AEC reference render device: {Name}", string.IsNullOrEmpty(value.Id) ? "system default" : value.Name);
+        PersistSettings();
+    }
+
+    partial void OnAllowAggregateAecReferenceChanged(bool value)
+    {
+        _pipeline.AllowAggregateAecReference = value;
+        _settings.AllowAggregateAecReference = value;
+        if (!_settingsLoading) Serilog.Log.Warning("Aggregate AEC reference: {State}; it can include unrelated playback routes", value ? "enabled" : "disabled");
         PersistSettings();
     }
 
@@ -994,7 +1027,7 @@ public partial class MainViewModel : ObservableObject
                 string? path;
                 try
                 {
-                    path = await _updateService.DownloadInstallerAsync(result.DownloadUrl, progress);
+                    path = await _updateService.DownloadInstallerAsync(result.DownloadUrl, result.ExpectedSha256, progress);
                 }
                 finally
                 {
@@ -1012,14 +1045,15 @@ public partial class MainViewModel : ObservableObject
                         System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Information);
                     if (go == System.Windows.MessageBoxResult.Yes)
                     {
-                        // 启动安装包（UAC 提权由安装包自身的 manifest 处理），随后退出本程序以便覆盖安装
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        // Re-hash from a non-writable handle immediately before launch so a
+                        // same-user replacement after download verification is detected.
+                        if (_updateService.TryLaunchVerifiedInstaller(path, result.ExpectedSha256))
                         {
-                            FileName = path,
-                            UseShellExecute = true
-                        });
-                        Serilog.Log.Information("UpdateService: 已启动安装包 {Path}，退出当前程序", path);
-                        Application.Current.Shutdown();
+                            Serilog.Log.Information("UpdateService: 已启动已验证安装包 {Path}，退出当前程序", path);
+                            App.RequestShutdown();
+                            return;
+                        }
+                        UpdateStatus = _updateService.LastDownloadError ?? "Installer verification failed";
                         return;
                     }
                     // 用户选稍后：提示安装包位置，不退出
@@ -1027,7 +1061,9 @@ public partial class MainViewModel : ObservableObject
                                    + $": {path}";
                     return;
                 }
-                UpdateStatus = Application.Current.TryFindResource("StrUpdateFailed") as string ?? "Download failed";
+                UpdateStatus = _updateService.LastDownloadError
+                               ?? Application.Current.TryFindResource("StrUpdateFailed") as string
+                               ?? "Download failed";
             }
 
             // 退路：打开 Release 页面让用户手动下
@@ -1221,7 +1257,11 @@ public partial class MainViewModel : ObservableObject
                     UseShellExecute = true,
                     Verb = "runas"   // 请求 UAC 提权
                 });
-                uninstall?.WaitForExit(30_000); // 最多等 30 秒
+                if (uninstall == null || !uninstall.WaitForExit(30_000) || uninstall.ExitCode != 0)
+                {
+                    Serilog.Log.Warning("TryRepairVbCable: 卸载超时或失败 ExitCode={ExitCode}", uninstall?.HasExited == true ? uninstall.ExitCode : null);
+                    return false;
+                }
 
                 // 等待 Windows 音频子系统刷新
                 System.Threading.Thread.Sleep(2000);
@@ -1235,13 +1275,19 @@ public partial class MainViewModel : ObservableObject
                     UseShellExecute = true,
                     Verb = "runas"
                 });
-                install?.WaitForExit(30_000);
+                if (install == null || !install.WaitForExit(30_000) || install.ExitCode != 0)
+                {
+                    Serilog.Log.Warning("TryRepairVbCable: 安装超时或失败 ExitCode={ExitCode}", install?.HasExited == true ? install.ExitCode : null);
+                    return false;
+                }
 
-                // 等待驱动注册完成
-                System.Threading.Thread.Sleep(3000);
-
-                // 检查是否修复成功
-                return VirtualMicWriter.IsCableInputAvailable();
+                // Wait for endpoint enumeration to stabilize instead of assuming a fixed delay proves success.
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    System.Threading.Thread.Sleep(1000);
+                    if (VirtualMicWriter.IsCableInputAvailable()) return true;
+                }
+                return false;
             }
             catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
@@ -1311,7 +1357,7 @@ public partial class MainViewModel : ObservableObject
     /// 需要管理员权限，通过 UAC 提权执行。
     /// </summary>
     [RelayCommand]
-    public void RestartAudioService()
+    public async Task RestartAudioService()
     {
         var confirm = MessageBox.Show(
             "将重启 Windows 音频服务（Audiosrv + AudioEndpointBuilder）。\n\n" +
@@ -1325,10 +1371,15 @@ public partial class MainViewModel : ObservableObject
 
         try
         {
-            // 先停管线，避免音频服务重启时 COM 对象失效导致崩溃
-            _ = StopPipelineCommand.ExecuteAsync(null);
+            // Wait for audio callbacks and COM resources to stop before restarting their service.
+            await StopPipelineCommand.ExecuteAsync(null);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "RestartAudioService: failed to stop pipeline");
+            StatusText = "Could not stop VoicePipe audio pipeline";
+            return;
+        }
 
         // 用 PowerShell 重启服务，通过 runas 提权
         var script = "Restart-Service -Name Audiosrv -Force; " +
@@ -1349,7 +1400,7 @@ public partial class MainViewModel : ObservableObject
             var proc = System.Diagnostics.Process.Start(psi);
             if (proc != null)
             {
-                proc.WaitForExit();
+                await proc.WaitForExitAsync();
                 if (proc.ExitCode == 0)
                 {
                     Serilog.Log.Information("RestartAudioService: 音频服务重启成功");

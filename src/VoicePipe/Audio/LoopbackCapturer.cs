@@ -61,11 +61,13 @@ internal sealed class CaptureRetryTracker
 /// 指数退避（1s→2s→4s→5s 上限），最多重试 10 次。
 /// 成功捕获数据后重置重试计数器。
 /// </summary>
-public class LoopbackCapturer : IDisposable
+public class LoopbackCapturer : IAggregateCapturer, IDisposable
 {
-    private Thread?          _captureThread;
+    private Thread? _captureThread;
     private CancellationTokenSource? _cts;
+    private TaskCompletionSource? _startupCompletion;
     private bool _disposed;
+    private const int StartupTimeoutMilliseconds = 10_000;
 
     public ProcessLoopbackCaptureMode CaptureMode { get; }
 
@@ -107,62 +109,68 @@ public class LoopbackCapturer : IDisposable
     public WaveFormat OutputFormat { get; } =
         WaveFormat.CreateIeeeFloatWaveFormat(AudioFormat.SampleRate, AudioFormat.Channels);
 
-    public Task StartAsync(int targetPid)
+    public async Task StartAsync(int targetPid)
     {
-        Stop();
+        await StopAsync().ConfigureAwait(false);
+        if (_disposed) throw new ObjectDisposedException(nameof(LoopbackCapturer));
         _cts = new CancellationTokenSource();
         _retryTracker.RecordPacketDelivered();
         var token = _cts.Token;
+        var startupCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _startupCompletion = startupCompletion;
 
-        _captureThread = new Thread(() => CaptureLoopWithRetry(targetPid, CaptureMode, token))
+        _captureThread = new Thread(() => CaptureLoopWithRetry(targetPid, CaptureMode, token, startupCompletion))
         {
             IsBackground = true,
             Name = $"LoopbackCapture-{CaptureMode}-PID{targetPid}"
         };
         _captureThread.Start();
-
+        try
+        {
+            await startupCompletion.Task.WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds)).ConfigureAwait(false);
+        }
+        catch
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
+        }
         Serilog.Log.Information("LoopbackCapturer: Process Loopback 启动 Mode={Mode} PID={Pid}", CaptureMode, targetPid);
-        return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 带自动重试的捕获入口。
-    /// 当 CaptureLoop 因 COMException 等瞬态错误退出时，
-    /// 自动重试（指数退避），直到成功或达到最大重试次数。
-    /// </summary>
-    private void CaptureLoopWithRetry(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token)
+    /// <summary>Retries transient startup failures, but reports actual Initialize/Start completion to the owner.</summary>
+    private void CaptureLoopWithRetry(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token, TaskCompletionSource startupCompletion)
     {
         while (!token.IsCancellationRequested && _retryTracker.CanRetry)
         {
             try
             {
-                CaptureLoop(pid, captureMode, token);
-                // CaptureLoop 正常退出 = 被 CancellationToken 取消
+                CaptureLoop(pid, captureMode, token, startupCompletion);
                 return;
             }
             catch (OperationCanceledException)
             {
+                startupCompletion.TrySetCanceled(token);
                 return;
             }
             catch (Exception ex)
             {
                 int failures = _retryTracker.RecordFailure();
                 int delaySeconds = Math.Min((int)Math.Pow(2, failures - 1), MaxBackoffSeconds);
-                Serilog.Log.Warning(ex,
-                    "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次），{D}s 后重试 PID={Pid}",
-                    failures, MaxRetries, delaySeconds, pid);
-
-                // 等待退避时间（如果被取消则立即退出）
+                Serilog.Log.Warning(ex, "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次），{D}s 后重试 PID={Pid}", failures, MaxRetries, delaySeconds, pid);
                 if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(delaySeconds)))
+                {
+                    startupCompletion.TrySetCanceled(token);
                     return;
+                }
             }
         }
 
-        if (!_retryTracker.CanRetry && !token.IsCancellationRequested)
+        if (!token.IsCancellationRequested)
         {
-            var msg = $"应用音频捕获失败（PID={pid}），已重试 {MaxRetries} 次";
-            Serilog.Log.Error("LoopbackCapturer: {Msg}", msg);
-            CaptureFailed?.Invoke(this, msg);
+            var failure = new InvalidOperationException($"应用音频捕获失败（PID={pid}），已重试 {MaxRetries} 次");
+            startupCompletion.TrySetException(failure);
+            Serilog.Log.Error("LoopbackCapturer: {Msg}", failure.Message);
+            CaptureFailed?.Invoke(this, failure.Message);
         }
     }
 
@@ -170,7 +178,7 @@ public class LoopbackCapturer : IDisposable
     /// 核心捕获循环：通过 COM 接口激活 WASAPI Per-Process Loopback。
     /// 异常直接向上抛出，由 CaptureLoopWithRetry 处理重试逻辑。
     /// </summary>
-    private unsafe void CaptureLoop(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token)
+    private unsafe void CaptureLoop(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token, TaskCompletionSource startupCompletion)
     {
         IAudioClient? audioClient = null;
         IAudioCaptureClient? captureClient = null;
@@ -216,6 +224,7 @@ public class LoopbackCapturer : IDisposable
             audioClient.SetEventHandle(eventHandle);
             audioClient.Start();
             started = true;
+            startupCompletion.TrySetResult();
 
             Serilog.Log.Information("LoopbackCapturer: WASAPI 流已启动");
 
@@ -360,19 +369,35 @@ public class LoopbackCapturer : IDisposable
             var audioClientGuid = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
 
             var completionHandler = new ActivateAudioInterfaceCompletionHandler();
-            ActivateAudioInterfaceAsync(
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                ref audioClientGuid,
-                ref propVariant,
-                completionHandler,
-                out _);
-
-            completionHandler.WaitForCompletion();
-
-            completionHandler.GetActivateResult(out int activateHr, out object activatedInterface);
-            if (activateHr < 0) Marshal.ThrowExceptionForHR(activateHr);
-
-            return (IAudioClient)activatedInterface;
+            IActivateAudioInterfaceAsyncOperation? activationOperation = null;
+            var resultConsumed = false;
+            try
+            {
+                // PreserveSig=false turns an immediate failure HRESULT into an exception here.
+                ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, ref audioClientGuid,
+                    ref propVariant, completionHandler, out activationOperation);
+                var result = completionHandler.Completion.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                resultConsumed = true;
+                if (result.HResult < 0)
+                {
+                    ReleaseActivatedInterface(result.ActivatedInterface);
+                    Marshal.ThrowExceptionForHR(result.HResult);
+                }
+                return (IAudioClient)result.ActivatedInterface!;
+            }
+            finally
+            {
+                // Completion synchronously reads the callback operation before it signals. If
+                // startup timed out, release a late activated interface rather than orphan it.
+                if (!resultConsumed)
+                    _ = completionHandler.Completion.Task.ContinueWith(ReleaseAbandonedActivationResult, TaskScheduler.Default);
+                if (activationOperation != null)
+                {
+                    var operation = activationOperation;
+                    if (completionHandler.Completion.Task.IsCompleted) ReleaseActivationOperation(operation);
+                    else _ = completionHandler.Completion.Task.ContinueWith(_ => ReleaseActivationOperation(operation), TaskScheduler.Default);
+                }
+            }
         }
         finally
         {
@@ -380,20 +405,30 @@ public class LoopbackCapturer : IDisposable
         }
     }
 
-    public void Stop()
-    {
-        _cts?.Cancel();
-        _captureThread?.Join(2000);
-        _captureThread = null;
-        _cts?.Dispose();
-        _cts = null;
-    }
-
     public Task StopAsync()
     {
-        Stop();
-        return Task.CompletedTask;
+        var cts = _cts;
+        var thread = _captureThread;
+        try { cts?.Cancel(); } catch { }
+        if (thread == null) return Task.CompletedTask;
+        // CaptureFailed is raised on this thread. Joining ourselves would deadlock;
+        // cleanup has already been scheduled by the owning transition in that case.
+        if (thread == Thread.CurrentThread) return Task.CompletedTask;
+        // The loop owns all COM clients and releases them in its finally. Do not
+        // clear/reuse this session or dispose its CTS until that finally has run.
+        return Task.Run(() =>
+        {
+            thread.Join();
+            if (ReferenceEquals(_captureThread, thread)) _captureThread = null;
+            if (ReferenceEquals(_cts, cts))
+            {
+                _cts = null;
+                try { cts?.Dispose(); } catch { }
+            }
+        });
     }
+
+    public void Stop() => StopAsync().GetAwaiter().GetResult();
 
     public void Dispose()
     {
@@ -547,30 +582,44 @@ public class LoopbackCapturer : IDisposable
             [MarshalAs(UnmanagedType.IUnknown)] out object activatedInterface);
     }
 
-    /// <summary>ActivateAudioInterfaceAsync 完成回调处理器</summary>
-    private class ActivateAudioInterfaceCompletionHandler
-        : IActivateAudioInterfaceCompletionHandler
+    private static void ReleaseActivationOperation(IActivateAudioInterfaceAsyncOperation operation)
     {
-        private IActivateAudioInterfaceAsyncOperation? _operation;
-        private readonly ManualResetEventSlim _completedEvent = new(false);
+        try { Marshal.ReleaseComObject(operation); } catch { }
+    }
 
-        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation activateOperation)
+    private static void ReleaseActivatedInterface(object? activatedInterface)
+    {
+        if (activatedInterface != null)
         {
-            _operation = activateOperation;
-            _completedEvent.Set();
-        }
-
-        public void WaitForCompletion(int timeoutMs = 5000)
-        {
-            if (!_completedEvent.Wait(timeoutMs))
-                throw new TimeoutException("ActivateAudioInterfaceAsync 超时");
-        }
-
-        public void GetActivateResult(out int hr, out object activatedInterface)
-        {
-            if (_operation == null)
-                throw new InvalidOperationException("激活尚未完成");
-            _operation.GetActivateResult(out hr, out activatedInterface);
+            try { Marshal.ReleaseComObject(activatedInterface); } catch { }
         }
     }
+
+    private static void ReleaseAbandonedActivationResult(Task<ActivationResult> completion)
+    {
+        if (completion.Status == TaskStatus.RanToCompletion)
+            ReleaseActivatedInterface(completion.Result.ActivatedInterface);
+    }
+
+    /// <summary>Reads the result on the native callback and never disposes an object the callback may still signal.</summary>
+    private sealed class ActivateAudioInterfaceCompletionHandler : IActivateAudioInterfaceCompletionHandler
+    {
+        internal readonly TaskCompletionSource<ActivationResult> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation operation)
+        {
+            try
+            {
+                operation.GetActivateResult(out int hr, out object activatedInterface);
+                Completion.TrySetResult(new ActivationResult(hr, activatedInterface));
+            }
+            catch (Exception ex)
+            {
+                Completion.TrySetException(ex);
+            }
+        }
+    }
+
+    private readonly record struct ActivationResult(int HResult, object? ActivatedInterface);
 }

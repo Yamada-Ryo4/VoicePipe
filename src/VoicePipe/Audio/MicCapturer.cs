@@ -51,14 +51,16 @@ public class MicCapturer : IDisposable
     private float[] _convertBuffer = new float[8192];
 
     /// <summary>在后台线程上初始化并启动 WASAPI 捕获，避免阻塞 UI 线程。</summary>
-    public void Start(string deviceId)
+    public void Start(string deviceId) => StartCore(deviceId, userRequested: true);
+
+    private void StartCore(string deviceId, bool userRequested)
     {
         int myGeneration;
         lock (_sync)
         {
             Stop(); // 先停掉当前的
             myGeneration = ++_generation; // 记录本次世代号
-            _reconnectAttempts = 0; // ★ 用户主动 Start 重置重连计数
+            if (userRequested) _reconnectAttempts = 0;
         }
 
         // 在 MTA 线程中做 WASAPI 初始化
@@ -143,7 +145,9 @@ public class MicCapturer : IDisposable
                                         if (_disposed || _generation != capturedGeneration) return;
                                     }
                                     Serilog.Log.Information("MicCapturer: 正在重连 {Id}", capturedDeviceId);
-                                    Start(capturedDeviceId);
+                                    // Auto reconnect must retain the bounded failure budget.  It creates a
+                                    // new generation only after the stopped generation has been validated.
+                                    StartCore(capturedDeviceId, userRequested: false);
                                 });
                             }
                         }

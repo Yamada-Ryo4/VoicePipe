@@ -131,6 +131,8 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     }
 
     public bool EchoCancellationAvailable => _micProcessor.EchoCancellationAvailable;
+    public string EchoCancellationStatus => _micProcessor.EchoCancellationStatus;
+    public string EchoCancellationBackend => _micProcessor.EchoCancellationBackend;
 
     internal void SetAecReferenceProvider(IAecReferenceProvider? provider)
         => _micProcessor.ReferenceProvider = provider;
@@ -191,8 +193,14 @@ public class AudioMixEngine : IWaveProvider, IDisposable
 
     // ★ 重采样缓存缓冲区（FeedMic 在 WASAPI 回调线程单线程调用，无需加锁）
     private float[]? _resampleStereoCache;
-    private float[]? _resampleRateCache;
     private float[]? _monoStereoCache;
+    // One persistent resampler per active mic format.  Recreating it per callback
+    // loses interpolation history and produces packet-boundary clicks/drift.
+    private StreamingLinearResampler? _micResampler;
+    private int _micResamplerSourceRate;
+    // Device position is endpoint-absolute; resampler phase is stream-relative.
+    private ulong _micResamplerEpochDevicePosition;
+    private bool _micResamplerHasEpoch;
 
     // --- 输入端：由 WASAPI 回调线程调用，只往 RingBuffer 里写数据 ---
 
@@ -203,31 +211,61 @@ public class AudioMixEngine : IWaveProvider, IDisposable
 
     public void FeedMic(MicrophoneCapturePacket packet)
     {
-        // Resample 后由分帧器按实际消费位置推进 packet 首帧 QPC，确保每个 480-sample AEC 帧
-        // 使用自己的 capture 时间戳，而不是回调完成后的旧/新 packet 时间。
+        // A real capture epoch must discard resampler/framer/ring history before the
+        // first post-gap sample; timestamp unreliability alone does not imply a gap.
+        if (packet.HasDiscontinuity)
+        {
+            _micResampler?.Reset();
+            _micResamplerHasEpoch = false;
+            _micBuffer.Clear();
+        }
+        // A source-format switch is another source epoch; discard stale phase before
+        // taking the first-output position used for timestamp reconstruction.
+        if (_micResampler != null && _micResamplerSourceRate != packet.Format.SampleRate)
+        {
+            _micResampler.Reset();
+            _micResampler = null;
+            _micResamplerHasEpoch = false;
+        }
+        if (!_micResamplerHasEpoch)
+        {
+            _micResamplerEpochDevicePosition = packet.DevicePosition;
+            _micResamplerHasEpoch = true;
+        }
+        double firstOutputSourcePosition = _micResampler?.NextOutputSourcePosition ?? 0;
         var (buf, len) = Resample(packet.Samples, packet.Count, packet.Format);
         ulong pipelineDevicePosition = packet.DevicePosition;
+        ulong qpc = packet.QpcPosition100Ns;
         if (packet.Format.SampleRate > 0 && packet.Format.SampleRate != AudioFormat.SampleRate)
         {
-            pipelineDevicePosition = (ulong)Math.Round(
-                packet.DevicePosition * (double)AudioFormat.SampleRate / packet.Format.SampleRate);
+            // The stream phase determines the first 48k sample position, rather than
+            // independently rounding every packet's device position.
+            double sourcePosition = firstOutputSourcePosition;
+            pipelineDevicePosition = (ulong)Math.Max(0, Math.Round(
+                (_micResamplerEpochDevicePosition + sourcePosition) * AudioFormat.SampleRate / packet.Format.SampleRate));
+            if (qpc != 0)
+            {
+                // packet.DevicePosition is absolute, phase is relative to this stream
+                // epoch. Signed offset retains the bridging sample before packet start.
+                double packetRelativeStart = (long)packet.DevicePosition - (long)_micResamplerEpochDevicePosition;
+                double offsetFrames = sourcePosition - packetRelativeStart;
+                long qpcOffset = (long)Math.Round(offsetFrames * 10_000_000d / packet.Format.SampleRate);
+                qpc = qpcOffset >= 0 ? qpc + (ulong)qpcOffset : qpc - Math.Min(qpc, (ulong)-qpcOffset);
+            }
         }
-        _micProcessor.ProcessStereo48k(
-            buf,
-            len,
-            pipelineDevicePosition,
-            packet.QpcPosition100Ns,
-            packet.TimestampReliable && !packet.HasDiscontinuity);
-        _micBuffer.Write(buf, 0, len);
+        var processed = _micProcessor.ProcessPacket(buf, len, pipelineDevicePosition, qpc,
+            packet.TimestampReliable, packet.HasDiscontinuity);
+        _micBuffer.Write(processed.Samples, 0, processed.Count);
     }
 
     public void FeedMic(float[] samples, int count, WaveFormat srcFormat)
     {
         // ★ Resample 返回缓存数组 + 有效长度，Write 用显式长度避免 ToArray()
         var (buf, len) = Resample(samples, count, srcFormat);
-        // 降噪：仅 Mic_Path，重采样后、写入 _micBuffer 前原地处理（关闭/不可用时为直通）。(Req 4.4)
-        _micProcessor.ProcessStereo48k(buf, len);
-        _micBuffer.Write(buf, 0, len);
+        // The processor owns packet framing; incomplete 10 ms AEC frames intentionally
+        // produce no output until completed, preventing zero-padded packet-boundary glitches.
+        var processed = _micProcessor.ProcessPacket(buf, len);
+        _micBuffer.Write(processed.Samples, 0, processed.Count);
     }
 
     // --- 输出端：由 WaveOutEvent 的播放线程调用，按需拉取混音数据 ---
@@ -418,62 +456,20 @@ public class AudioMixEngine : IWaveProvider, IDisposable
             channels = 2;
         }
 
-        // 采样率转换（如 44100Hz → 48000Hz）：仅当设备采样率与管线不一致时才转
         if (srcFmt.SampleRate != AudioFormat.SampleRate)
-            return ResampleRate(workBuf, workLen, srcFmt.SampleRate, AudioFormat.SampleRate, channels);
-
-        return (workBuf, workLen);
-    }
-
-    /// <summary>
-    /// 三次 Hermite 插值重采样，返回 (缓存数组, 有效样本数)，零分配。
-    /// </summary>
-    private (float[] buf, int len) ResampleRate(float[] input, int inputLen, int srcRate, int dstRate, int channels)
-    {
-        double ratio = (double)srcRate / dstRate;
-        int srcFrames = inputLen / channels;
-        int dstFrames = (int)Math.Ceiling(srcFrames / ratio);
-        int outputLen = dstFrames * channels;
-
-        // ★ 缓存输出缓冲区，直接返回，不再拷贝
-        if (_resampleRateCache == null || _resampleRateCache.Length < outputLen)
-            _resampleRateCache = new float[outputLen];
-
-        for (int f = 0; f < dstFrames; f++)
         {
-            double srcF = f * ratio;
-            int i1 = (int)srcF;
-            float t = (float)(srcF - i1);
-
-            for (int c = 0; c < channels; c++)
+            // Work buffers are always stereo by this point. Keep source phase/history
+            // across WASAPI packets; source format changes begin a real new epoch.
+            if (_micResampler == null || _micResamplerSourceRate != srcFmt.SampleRate)
             {
-                float s0 = GetSample(input, i1 - 1, c, channels, srcFrames);
-                float s1 = GetSample(input, i1,     c, channels, srcFrames);
-                float s2 = GetSample(input, i1 + 1, c, channels, srcFrames);
-                float s3 = GetSample(input, i1 + 2, c, channels, srcFrames);
-                _resampleRateCache[f * channels + c] = CatmullRom(s0, s1, s2, s3, t);
+                _micResampler = new StreamingLinearResampler(srcFmt.SampleRate, AudioFormat.SampleRate, channels);
+                _micResamplerSourceRate = srcFmt.SampleRate;
             }
+            int outputLen = _micResampler.Process(workBuf, workLen);
+            return (_micResampler.OutputBuffer, outputLen);
         }
 
-        return (_resampleRateCache, outputLen); // ★ 直接返回缓存，零分配
-    }
-
-    private static float GetSample(float[] buf, int frame, int ch, int channels, int totalFrames)
-    {
-        int clamped = Math.Clamp(frame, 0, totalFrames - 1);
-        return buf[clamped * channels + ch];
-    }
-
-    private static float CatmullRom(float p0, float p1, float p2, float p3, float t)
-    {
-        float t2 = t * t;
-        float t3 = t2 * t;
-        return 0.5f * (
-            (2f * p1) +
-            (-p0 + p2) * t +
-            (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 +
-            (-p0 + 3f * p1 - 3f * p2 + p3) * t3
-        );
+        return (workBuf, workLen);
     }
 
     public void Reset()
@@ -481,6 +477,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         _appBuffer.Clear();
         _micBuffer.Clear();
         _monitorBuffer.Clear(); // ★ 清监听缓冲，切换/重启时避免残留
+        _micResampler?.Reset();
         _micProcessor.Reset(); // 清 AEC/RNNoise 跨帧状态，避免切麦残留
     }
 
@@ -488,6 +485,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     public void ResetMicProcessing()
     {
         _micBuffer.Clear();
+        _micResampler?.Reset();
         _micProcessor.Reset();
     }
 

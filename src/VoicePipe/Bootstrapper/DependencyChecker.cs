@@ -6,23 +6,31 @@ namespace VoicePipe.Bootstrapper;
 public record DependencyStatus(bool WindowsOk, bool VbCableOk, string WindowsVersion);
 
 /// <summary>
-/// 检测运行依赖：Windows 版本（>= 10 Build 19041）和 VB-Cable 驱动。
+/// 检测应用的基础运行依赖。进程回环和 AEC 参考源由运行时原生 API 的实际结果决定，
+/// 不根据 Windows 构建号预先禁用或宣称不可用。
 /// </summary>
 public static class DependencyChecker
 {
+    private static readonly Version MinimumWindowsVersion = new(10, 0, 19041);
+
     public static DependencyStatus Check()
     {
         var winVer = Environment.OSVersion.Version;
-        // Windows 10 Build 19041 → Version 10.0.19041
-        bool winOk = winVer.Major >= 10 && winVer.Build >= 19041;
+        bool windowsOk = IsSupportedWindowsVersion(winVer);
         bool cableOk = IsVbCableInstalled();
         string verStr = $"Windows {winVer.Major}.{winVer.Minor} Build {winVer.Build}";
 
-        Serilog.Log.Information("DependencyChecker: Win={Win} Build={Build} Cable={Cable}",
-            winVer, winVer.Build, cableOk);
+        Serilog.Log.Information("DependencyChecker: Win={Win} Build={Build} WindowsOk={WindowsOk} Cable={Cable}",
+            winVer, winVer.Build, windowsOk, cableOk);
 
-        return new DependencyStatus(winOk, cableOk, verStr);
+        return new DependencyStatus(windowsOk, cableOk, verStr);
     }
+
+    /// <summary>
+    /// Checks the app's target-platform prerequisite only. This does not predict whether
+    /// optional process loopback or AEC APIs will succeed on a particular device.
+    /// </summary>
+    public static bool IsSupportedWindowsVersion(Version version) => version.CompareTo(MinimumWindowsVersion) >= 0;
 
     public static bool IsVbCableInstalled()
     {

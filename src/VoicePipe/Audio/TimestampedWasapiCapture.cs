@@ -5,30 +5,33 @@ using NAudio.Wave;
 namespace VoicePipe.Audio;
 
 internal readonly record struct WasapiCapturePacket(
-    byte[] Buffer,
-    int BytesRecorded,
-    WaveFormat Format,
-    ulong DevicePosition,
-    ulong QpcPosition100Ns,
-    bool HasDiscontinuity,
-    bool HasTimestampError);
+    byte[] Buffer, int BytesRecorded, WaveFormat Format, ulong DevicePosition,
+    ulong QpcPosition100Ns, bool HasDiscontinuity, bool HasTimestampError);
 
-/// <summary>保留 WASAPI packet 原生 device position/QPC 的麦克风捕获。</summary>
+/// <summary>WASAPI capture retaining endpoint packet device position and QPC timestamps.</summary>
 internal sealed class TimestampedWasapiCapture : IDisposable
 {
     private const long ReferenceTimesPerMillisecond = 10_000;
+    private const uint WaitTimeoutMilliseconds = 100;
     private readonly AudioClient _audioClient;
+    private readonly bool _loopback;
     private AudioCaptureClient? _captureClient;
     private readonly object _sync = new();
     private Thread? _captureThread;
     private CancellationTokenSource? _cts;
+    private TaskCompletionSource? _stopped;
+    private EventWaitHandle? _dataReady;
     private byte[] _buffer = Array.Empty<byte>();
     private volatile bool _started;
+    private bool _stopRequested;
     private bool _disposed;
+    private bool _nativeDisposed;
+    private bool _everStarted;
 
-    internal TimestampedWasapiCapture(MMDevice device)
+    internal TimestampedWasapiCapture(MMDevice device, bool loopback = false)
     {
         _audioClient = device.AudioClient;
+        _loopback = loopback;
         WaveFormat = _audioClient.MixFormat.AsStandardWaveFormat();
     }
 
@@ -42,27 +45,31 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         lock (_sync)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(TimestampedWasapiCapture));
-            if (_captureThread != null) throw new InvalidOperationException("Previous recording still in progress");
-
-            const int bufferMilliseconds = 100;
-            _audioClient.Initialize(
-                AudioClientShareMode.Shared,
-                AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultQuality,
-                ReferenceTimesPerMillisecond * bufferMilliseconds,
-                0,
-                WaveFormat,
-                Guid.Empty);
-
+            if (_everStarted) throw new InvalidOperationException("Create a new WASAPI client for a new capture session.");
+            _everStarted = true;
+            _stopRequested = false;
+            var flags = AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultQuality |
+                        AudioClientStreamFlags.EventCallback;
+            if (_loopback) flags |= AudioClientStreamFlags.Loopback;
+            // 10 ms requested shared-mode period; the endpoint selects its actual period.
+            _audioClient.Initialize(AudioClientShareMode.Shared, flags,
+                ReferenceTimesPerMillisecond * 10, 0, WaveFormat, Guid.Empty);
+            _dataReady = new EventWaitHandle(false, EventResetMode.AutoReset);
+            _audioClient.SetEventHandle(_dataReady.SafeWaitHandle.DangerousGetHandle());
             int bytesPerFrame = WaveFormat.Channels * WaveFormat.BitsPerSample / 8;
             _buffer = new byte[_audioClient.BufferSize * bytesPerFrame];
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
+            _stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _captureThread = new Thread(() => CaptureLoop(bytesPerFrame, token))
+            { IsBackground = true, Name = _loopback ? "TimestampedLoopbackCapture" : "TimestampedMicCapture" };
+            try { _captureThread.Start(); }
+            catch
             {
-                IsBackground = true,
-                Name = "TimestampedMicCapture"
-            };
-            _captureThread.Start();
+                _captureThread = null;
+                _stopped.TrySetResult();
+                throw;
+            }
         }
     }
 
@@ -75,27 +82,43 @@ internal sealed class TimestampedWasapiCapture : IDisposable
             _captureClient = captureClient;
             _audioClient.Start();
             _started = true;
-            int sleepMilliseconds = Math.Max(1, (int)(_audioClient.StreamLatency / ReferenceTimesPerMillisecond / 2));
-
+            var ready = _dataReady ?? throw new InvalidOperationException("Capture event missing");
             while (!token.IsCancellationRequested)
             {
-                if (token.WaitHandle.WaitOne(sleepMilliseconds)) break;
+                // Bounded wait lets cancellation remain responsive if a faulty driver
+                // never signals the event.
+                if (!ready.WaitOne((int)WaitTimeoutMilliseconds)) continue;
+                if (token.IsCancellationRequested) break;
                 ReadPackets(captureClient, bytesPerFrame, token);
             }
         }
-        catch (Exception ex)
-        {
-            if (!token.IsCancellationRequested) error = ex;
-        }
+        catch (Exception) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { error = ex; }
         finally
         {
-            if (_started)
+            if (_started) { try { _audioClient.Stop(); } catch { } _started = false; }
+            try
             {
-                try { _audioClient.Stop(); } catch { }
-                _started = false;
+                if (!token.IsCancellationRequested && !_stopRequested)
+                    RecordingStopped?.Invoke(this, new StoppedEventArgs(error));
             }
-            if (ShouldRaiseRecordingStopped(token.IsCancellationRequested))
-                RecordingStopped?.Invoke(this, new StoppedEventArgs(error));
+            catch (Exception callbackError)
+            {
+                Serilog.Log.Error(callbackError, "TimestampedWasapiCapture: RecordingStopped handler failed");
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _captureThread = null;
+                    _cts?.Dispose();
+                    _cts = null;
+                    _dataReady?.Dispose();
+                    _dataReady = null;
+                    _stopped?.TrySetResult();
+                    if (_disposed) DisposeNativeLocked();
+                }
+            }
         }
     }
 
@@ -104,61 +127,80 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         int packetFrames = captureClient.GetNextPacketSize();
         while (packetFrames > 0 && !token.IsCancellationRequested)
         {
-            IntPtr data = captureClient.GetBuffer(
-                out int frames,
-                out AudioClientBufferFlags flags,
-                out long devicePosition,
-                out long qpcPosition);
+            IntPtr data = captureClient.GetBuffer(out int frames, out AudioClientBufferFlags flags,
+                out long devicePosition, out long qpcPosition);
+            WasapiCapturePacket packet = default;
+            bool deliver = false;
             try
             {
                 int bytes = frames * bytesPerFrame;
                 if (_buffer.Length < bytes) _buffer = new byte[bytes];
-                if ((flags & AudioClientBufferFlags.Silent) != 0 || data == IntPtr.Zero)
-                    Array.Clear(_buffer, 0, bytes);
-                else
-                    Marshal.Copy(data, _buffer, 0, bytes);
-
-                DataAvailable?.Invoke(this, new WasapiCapturePacket(
-                    _buffer,
-                    bytes,
-                    WaveFormat,
-                    unchecked((ulong)devicePosition),
-                    unchecked((ulong)qpcPosition),
+                if ((flags & AudioClientBufferFlags.Silent) != 0 || data == IntPtr.Zero) Array.Clear(_buffer, 0, bytes);
+                else Marshal.Copy(data, _buffer, 0, bytes);
+                packet = new WasapiCapturePacket(_buffer, bytes, WaveFormat,
+                    unchecked((ulong)devicePosition), unchecked((ulong)qpcPosition),
                     (flags & AudioClientBufferFlags.DataDiscontinuity) != 0,
-                    (flags & AudioClientBufferFlags.TimestampError) != 0));
+                    (flags & AudioClientBufferFlags.TimestampError) != 0);
+                deliver = !token.IsCancellationRequested;
             }
-            finally
-            {
-                captureClient.ReleaseBuffer(frames);
-            }
+            finally { captureClient.ReleaseBuffer(frames); }
+            // The native packet is released before any DSP/callback work.  Buffer is
+            // managed and remains valid synchronously until the next capture packet.
+            if (deliver && !token.IsCancellationRequested) DataAvailable?.Invoke(this, packet);
             packetFrames = captureClient.GetNextPacketSize();
         }
     }
 
-    internal void StopRecording()
+    internal Task StopRecordingAsync()
     {
         Thread? thread;
         CancellationTokenSource? cts;
+        Task completion;
         lock (_sync)
         {
+            _stopRequested = true;
             thread = _captureThread;
-            _captureThread = null;
             cts = _cts;
-            _cts = null;
+            completion = _stopped?.Task ?? Task.CompletedTask;
         }
         try { cts?.Cancel(); } catch { }
-        if (thread != null && thread != Thread.CurrentThread) thread.Join(2000);
-        try { cts?.Dispose(); } catch { }
+        // A callback may stop its own capture. It cannot wait for itself; the thread's
+        // finally retains the actual completion ownership for external callers.
+        if (thread == Thread.CurrentThread) return Task.CompletedTask;
+        return AwaitStopAsync(thread, completion);
     }
+
+    private static async Task AwaitStopAsync(Thread? thread, Task completion)
+    {
+        if (thread != null) await Task.Run(thread.Join).ConfigureAwait(false);
+        await completion.ConfigureAwait(false);
+    }
+
+    internal void StopRecording() => StopRecordingAsync().GetAwaiter().GetResult();
 
     public void Dispose()
     {
+        Thread? thread;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
+            thread = _captureThread;
         }
-        StopRecording();
+        var stop = StopRecordingAsync();
+        if (thread == Thread.CurrentThread) return; // loop finally performs native disposal
+        stop.GetAwaiter().GetResult();
+        lock (_sync) DisposeNativeLocked();
+    }
+
+    private void DisposeNativeLocked()
+    {
+        if (_nativeDisposed) return;
+        _nativeDisposed = true;
+        _dataReady?.Dispose();
+        _dataReady = null;
+        _cts?.Dispose();
+        _cts = null;
         try { _captureClient?.Dispose(); } catch { }
         _captureClient = null;
         try { _audioClient.Dispose(); } catch { }

@@ -6,6 +6,7 @@ internal interface IAecReferenceProvider
 {
     int ChannelCount { get; }
     int Generation => 0;
+    int MaxFramesPerRead => 1;
     bool TryGetLastPacketTiming(out AudioPacketTiming timing)
     {
         timing = default;
@@ -22,6 +23,12 @@ internal interface IAudioFrameEchoCanceller : IDisposable
     void ProcessFrame(float[] microphone, float[] referenceInterleaved, int referenceChannels, float[] output);
     void SetStreamDelayMs(int delayMs) { }
     void Reset();
+}
+
+internal interface IStreamingAudioEchoCanceller : IAudioFrameEchoCanceller
+{
+    void ProcessRenderFrame(float[] referenceInterleaved, int referenceChannels);
+    void ProcessCaptureFrame(float[] microphone, float[] output);
 }
 
 /// <summary>SpeexDSP 同步多参考 AEC；每次处理 48kHz/480-sample 单声道麦克风帧。</summary>

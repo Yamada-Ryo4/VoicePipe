@@ -21,6 +21,9 @@ public class PipelineManager : IDisposable
     private volatile int _aecFallbackPid;
     private volatile int _currentPid;
     private MicCapturer? _micCapture;
+    // Callback lease: revocation and processor reset/new-session handover are atomic
+    // with respect to the callback body, not merely a generation check at entry.
+    private readonly CallbackOwnership<MicCapturer> _micCallbackOwnership = new();
     private VirtualMicWriter? _writer;
     private readonly SystemRenderReferenceManager _aecReferences = new();
 
@@ -101,6 +104,19 @@ public class PipelineManager : IDisposable
     }
 
     public bool EchoCancellationAvailable => _mixer.EchoCancellationAvailable;
+    public string EchoCancellationStatus => _mixer.EchoCancellationEnabled &&
+        _aecReferences.CurrentSourceStatus == "UnsupportedFormat" ? "UnsupportedFormat" : _mixer.EchoCancellationStatus;
+    public string EchoCancellationBackend => _mixer.EchoCancellationBackend;
+    public string AecReferenceDeviceId
+    {
+        get => _aecReferences.ReferenceDeviceId;
+        set => _aecReferences.ReferenceDeviceId = value ?? string.Empty;
+    }
+    public bool AllowAggregateAecReference
+    {
+        get => _aecReferences.AllowAggregateFallback;
+        set => _aecReferences.AllowAggregateFallback = value;
+    }
 
     // ── 本地监听（耳机回放）pass-through。独立于 VB-Cable 路径，绝不影响其 10ms 延迟。──
 
@@ -111,10 +127,7 @@ public class PipelineManager : IDisposable
         set
         {
             _mixer.MonitorEnabled = value;
-            // ★ Task.Run：EnsureStarted/Stop 内有 lock(_sync) + 慢 COM 调用（WasapiOut），
-            //   不能在 UI 线程同步调，否则后台线程持 _sync 时 UI 线程等 _sync 立即卡死。
-            if (value) _ = Task.Run(() => _monitor?.EnsureStarted());
-            else _ = Task.Run(() => _monitor?.Stop());
+            _ = ReconcileMonitorAsync(value);
         }
     }
 
@@ -153,6 +166,43 @@ public class PipelineManager : IDisposable
         }
     }
 
+    private void OnWriterPlaybackStopped(object? sender, Exception? error)
+    {
+        _ = HandleWriterPlaybackStoppedAsync(sender as VirtualMicWriter, error);
+    }
+
+    private async Task HandleWriterPlaybackStoppedAsync(VirtualMicWriter? writer, Exception? error)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (writer == null || !ReferenceEquals(writer, _writer)) return;
+            _writer = null;
+            _mixer.VbCableActive = false;
+            if (error != null)
+            {
+                Serilog.Log.Error(error, "Virtual microphone output stopped");
+                CaptureFailed?.Invoke(this, "Virtual microphone output stopped unexpectedly.");
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task ReconcileMonitorAsync(bool requestedEnabled)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // A newer setter/start/stop transition wins while this request queued.
+            if (_mixer.MonitorEnabled != requestedEnabled) return;
+            var monitor = _monitor;
+            if (monitor == null) return;
+            if (requestedEnabled) await Task.Run(monitor.EnsureStarted).ConfigureAwait(false);
+            else await Task.Run(monitor.Stop).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
     public async Task StartAsync(int targetPid, string micId)
     {
         Serilog.Log.Information("StartAsync: 等待 _gate PID={Pid} Mic={Mic}", targetPid, micId);
@@ -184,8 +234,9 @@ public class PipelineManager : IDisposable
             // 只在不能复用时才停（WasapiOut.Stop / WasapiCapture.Dispose 都是慢同步 COM 调用）
             if (!reuseWriter)
             {
-                _writer?.Stop();
+                var oldWriter = _writer;
                 _writer = null;
+                if (oldWriter != null) oldWriter.StopAsync().GetAwaiter().GetResult();
             }
             if (!reuseMic)
             {
@@ -193,6 +244,7 @@ public class PipelineManager : IDisposable
                 //   HyperX 等虚拟音频设备的 WasapiCapture.Dispose 可能卡数秒（驱动慢）。
                 //   之前同步 await 等 Dispose 完成 -> StartAsync 卡住 -> 用户再切麦 -> 第二次 StartAsync 等 _gate -> 永久死锁。
                 //   现在把旧 capturer 拎出来后台 Dispose，立即 _micCapture = null 让 StartAsync 继续。
+                RevokeMicCallbackOwnership();
                 var oldMic = _micCapture;
                 _micCapture = null;
                 if (oldMic != null)
@@ -234,8 +286,8 @@ public class PipelineManager : IDisposable
                 }
                 if (_aecFallbackPid == pid)
                 {
-                    int frames = args.Count / 2;
-                    if (frames > appFallbackMono.Length) appFallbackMono = new float[frames];
+                    int requiredSamples = args.Count;
+                    if (requiredSamples > appFallbackMono.Length) appFallbackMono = new float[requiredSamples];
                     _aecReferences.FeedAppReference(pid, appFallbackMono, args);
                 }
             };
@@ -253,14 +305,19 @@ public class PipelineManager : IDisposable
 
         // ★ 复用 Writer 时不要 Reset mixer：会清空 RingBuffer 导致正在输出的连续流出现微杂音/断续。
         //   只有真的拆建过 writer 时才需要 Reset 以避免遗留数据。
-        if (!reuseWriter) _mixer.Reset();
+        if (!reuseWriter) _micCallbackOwnership.Handover(reuseMic ? _micCapture : null, _mixer.Reset);
 
+        // A standalone monitor may currently be the mixer consumer.  Quiesce it before
+        // starting the writer, so it cannot race the writer's first Read callback.
+        if (!reuseWriter && _monitor != null)
+            await Task.Run(() => _monitor.Stop());
         // ★ Writer 初始化（FindCableInputDevice 枚举 + WasapiOut 构造）移到后台线程
         if (!reuseWriter)
         {
             Serilog.Log.Information("StartAsync: 初始化 Writer");
             var writer = new VirtualMicWriter();
             await Task.Run(() => writer.Initialize(_mixer));
+            writer.PlaybackStopped += OnWriterPlaybackStopped;
             _writer = writer;
             Serilog.Log.Information("StartAsync: Writer 初始化完成");
         }
@@ -270,11 +327,15 @@ public class PipelineManager : IDisposable
         // 麦克风：复用就跳过整次 Start（几毫秒级；否则才重建）
         if (!reuseMic)
         {
-            _mixer.ResetMicProcessing();
-            Serilog.Log.Information("StartAsync: 创建新 MicCapturer Mic={Mic}", micId);
-            _micCapture = new MicCapturer();
-            _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
-            _micCapture.Start(micId);
+            var next = new MicCapturer();
+            next.SamplesAvailable += OnMicSamplesAvailable;
+            _micCallbackOwnership.Handover(next, () =>
+            {
+                _mixer.ResetMicProcessing();
+                Serilog.Log.Information("StartAsync: 创建新 MicCapturer Mic={Mic}", micId);
+                _micCapture = next;
+                next.Start(micId);
+            });
             Serilog.Log.Information("StartAsync: MicCapturer Start 已调用");
         }
         _aecReferences.SetEnabled(true); // 始终保持参考通道运行，AEC 后台持续适应
@@ -283,7 +344,7 @@ public class PipelineManager : IDisposable
         //   用 EnsureStarted 幂等启动，已在跑就直接复用，避免每次 StartAsync 都 Stop+New 一次（~50ms）
         _monitor ??= new MonitorOutput(_mixer);
         _monitor.TargetDeviceId = _monitorDeviceId; // 套用持久化的监听设备（空=系统默认）
-        if (_mixer.MonitorEnabled) { var m = _monitor; _ = Task.Run(() => m.EnsureStarted()); } // ★ fire-and-forget
+        if (_mixer.MonitorEnabled) await Task.Run(_monitor.EnsureStarted);
         Serilog.Log.Information("StartAsync: 全部完成");
         }
         finally
@@ -328,10 +389,11 @@ public class PipelineManager : IDisposable
             foreach (var kv in _loopbackCache)
                 kv.Value.Paused = kv.Key != fallbackPid;
 
-            if (!reuseWriter) _mixer.Reset();
+            if (!reuseWriter) _micCallbackOwnership.Handover(reuseMic ? _micCapture : null, _mixer.Reset);
 
             if (!reuseWriter)
             {
+                if (_monitor != null) await Task.Run(() => _monitor.Stop());
                 var writer = new VirtualMicWriter();
                 await Task.Run(() => writer.Initialize(_mixer));
                 _writer = writer;
@@ -340,16 +402,20 @@ public class PipelineManager : IDisposable
 
             if (!reuseMic)
             {
-                _mixer.ResetMicProcessing();
-                _micCapture = new MicCapturer();
-                _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
-                _micCapture.Start(micId);
+                var next = new MicCapturer();
+                next.SamplesAvailable += OnMicSamplesAvailable;
+                _micCallbackOwnership.Handover(next, () =>
+                {
+                    _mixer.ResetMicProcessing();
+                    _micCapture = next;
+                    next.Start(micId);
+                });
             }
             _aecReferences.SetEnabled(true); // 始终保持参考通道运行，AEC 后台持续适应
 
             _monitor ??= new MonitorOutput(_mixer);
             _monitor.TargetDeviceId = _monitorDeviceId;
-            if (_mixer.MonitorEnabled) _monitor.EnsureStarted();
+            if (_mixer.MonitorEnabled) await Task.Run(_monitor.EnsureStarted);
 
             Serilog.Log.Information("PipelineManager: 麦克风直通已启动（无音频源）Mic={Mic}", micId);
         }
@@ -366,11 +432,13 @@ public class PipelineManager : IDisposable
         Serilog.Log.Information("StopAsync: _gate 获取成功");
         try
         {
-        // ★ 停 VB-Cable 输出（writer）。fire-and-forget：VB-Cable WasapiOut.Stop 可能慢。
+        // Writer is the sole mixer pump while VB-Cable is active.  Its callback must
+        // quiesce before publishing standalone-monitor ownership, or two consumers
+        // could drain the same buffers/scratch concurrently.
         var oldWriter = _writer;
         _writer = null;
         if (oldWriter != null)
-            _ = Task.Run(() => { try { oldWriter.Stop(); } catch { } });
+            await oldWriter.StopAsync();
         _mixer.VbCableActive = false;
 
         // ★ 监听是否还开着，决定停止语义：
@@ -389,17 +457,17 @@ public class PipelineManager : IDisposable
             // ★ 监听已开 -> 确保监听输出链在跑（它现在自驱动混音引擎）
             //   Task.Run：EnsureStarted 内 lock(_sync) + 慢 COM，不能在 UI 线程同步调
             var mon = _monitor;
-            if (mon != null) _ = Task.Run(() => mon.EnsureStarted());
+            if (mon != null) await Task.Run(mon.EnsureStarted);
             // MicCapturer 保持不动，继续 FeedMic -> GenerateMonitorStandalone 消费
         }
         else
         {
             // 完全停止：停监听输出、暂停所有 loopback、释放 mic、清波形显示
             var monStop = _monitor;
-            if (monStop != null) _ = Task.Run(() => monStop.Stop());
+            if (monStop != null) await Task.Run(monStop.Stop);
             foreach (var capturer in _loopbackCache.Values)
                 capturer.Paused = true;
-            // ★ fire-and-forget mic Dispose（同 StartAsync：驱动可能卡数秒）
+            RevokeMicCallbackOwnership();
             var oldMic = _micCapture;
             _micCapture = null;
             if (oldMic != null)
@@ -466,8 +534,8 @@ public class PipelineManager : IDisposable
                         _mixer.FeedApp(args.Samples, args.Count);
                     if (_aecFallbackPid == pid)
                     {
-                        int frames = args.Count / 2;
-                        if (frames > appFallbackMono.Length) appFallbackMono = new float[frames];
+                        int requiredSamples = args.Count;
+                        if (requiredSamples > appFallbackMono.Length) appFallbackMono = new float[requiredSamples];
                         _aecReferences.FeedAppReference(pid, appFallbackMono, args);
                     }
                 };
@@ -515,7 +583,7 @@ public class PipelineManager : IDisposable
                 _monitor ??= new MonitorOutput(_mixer);
                 _monitor.TargetDeviceId = _monitorDeviceId;
                 var mon1 = _monitor;
-                if (mon1 != null) _ = Task.Run(() => mon1.EnsureStarted());
+                if (mon1 != null) await Task.Run(mon1.EnsureStarted);
                 return;
             }
 
@@ -526,14 +594,19 @@ public class PipelineManager : IDisposable
                             && string.Equals(_micCapture.CurrentDeviceId, micId, StringComparison.Ordinal);
             if (!micAlive && !string.IsNullOrEmpty(micId))
             {
+                RevokeMicCallbackOwnership();
                 var oldMic = _micCapture;
                 _micCapture = null;
                 if (oldMic != null)
                     _ = Task.Run(() => { try { oldMic.Dispose(); } catch { } });
-                _mixer.ResetMicProcessing();
-                _micCapture = new MicCapturer();
-                _micCapture.SamplesAvailable += (_, args) => _mixer.FeedMic(args);
-                _micCapture.Start(micId);
+                var next = new MicCapturer();
+                next.SamplesAvailable += OnMicSamplesAvailable;
+                _micCallbackOwnership.Handover(next, () =>
+                {
+                    _mixer.ResetMicProcessing();
+                    _micCapture = next;
+                    next.Start(micId);
+                });
             }
             _aecReferences.SetEnabled(_micCapture != null);
             if (!string.IsNullOrEmpty(micId))
@@ -542,7 +615,7 @@ public class PipelineManager : IDisposable
             _monitor ??= new MonitorOutput(_mixer);
             _monitor.TargetDeviceId = _monitorDeviceId;
             var mon2 = _monitor;
-            if (mon2 != null) _ = Task.Run(() => mon2.EnsureStarted());
+            if (mon2 != null) await Task.Run(mon2.EnsureStarted);
         }
         finally
         {
@@ -561,7 +634,8 @@ public class PipelineManager : IDisposable
         try
         {
             if (_mixer.VbCableActive) return; // VB-Cable 在跑，mic 归主路径管，别动
-            _ = Task.Run(() => _monitor?.Stop()); // ★ fire-and-forget：Stop 内有 lock(_sync) + 慢 COM
+            if (_monitor != null) await Task.Run(_monitor.Stop);
+            RevokeMicCallbackOwnership();
             var oldMic = _micCapture;
             _micCapture = null;
             if (oldMic != null)
@@ -576,6 +650,14 @@ public class PipelineManager : IDisposable
             _gate.Release();
         }
     }
+
+    private void OnMicSamplesAvailable(object? sender, MicrophoneCapturePacket packet)
+    {
+        if (sender is MicCapturer capture)
+            _micCallbackOwnership.TryRun(capture, () => _mixer.FeedMic(packet));
+    }
+
+    private void RevokeMicCallbackOwnership() => _micCallbackOwnership.Revoke();
 
     /// <summary>
     /// 扫描缓存，清理已退出进程的 LoopbackCapturer 会话。
@@ -612,6 +694,7 @@ public class PipelineManager : IDisposable
     /// </summary>
     public void Dispose()
     {
+        RevokeMicCallbackOwnership();
         _writer?.Stop();
         _writer = null;
 

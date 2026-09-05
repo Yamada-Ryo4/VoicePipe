@@ -86,7 +86,7 @@
                 <StackPanel Grid.Column="0">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
                         <TextBlock FontSize="22" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">VoicePipe</TextBlock>
-                        <TextBlock Text="v1.2.53" FontSize="11" Foreground="{DynamicResource TextSecBrush}"
+                        <TextBlock Text="v1.2.55" FontSize="11" Foreground="{DynamicResource TextSecBrush}"
                                    VerticalAlignment="Bottom" Margin="8,0,0,4"/>
                     </StackPanel>
                     <TextBlock Text="{DynamicResource StrSubtitle}"
@@ -630,18 +630,99 @@
                                        HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
                         </Grid>
 
-                        <!-- 一键系统级 AEC：自动监听所有真实播放端点，不向用户暴露设备选择。 -->
-                        <Grid Margin="0,14,0,0">
+                    </StackPanel>
+                </Border>
+
+                <Border Background="{DynamicResource BgPanelBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                        CornerRadius="8" Margin="0,0,0,16" Padding="20,12">
+                    <StackPanel>
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrEchoCancellation}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="12" VerticalAlignment="Center"/>
+                            <ToggleButton x:Name="AecDetailsToggle" Grid.Column="0" IsChecked="False"
+                                          Content="{DynamicResource StrEchoCancellation}"
+                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                          FontSize="13" FontWeight="SemiBold" Cursor="Hand"
+                                          HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent" Padding="0,4,8,4">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock x:Name="AecExpandTriangle" Text="&#x25B6;" FontSize="9"
+                                                           Foreground="{DynamicResource TextSecBrush}"
+                                                           VerticalAlignment="Center" Margin="0,0,8,0"
+                                                           RenderTransformOrigin="0.5,0.5">
+                                                    <TextBlock.RenderTransform><RotateTransform Angle="0"/></TextBlock.RenderTransform>
+                                                </TextBlock>
+                                                <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Trigger.EnterActions>
+                                                    <BeginStoryboard>
+                                                        <Storyboard>
+                                                            <DoubleAnimation Storyboard.TargetName="AecExpandTriangle"
+                                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                             To="90" Duration="0:0:0.18"/>
+                                                        </Storyboard>
+                                                    </BeginStoryboard>
+                                                </Trigger.EnterActions>
+                                                <Trigger.ExitActions>
+                                                    <BeginStoryboard>
+                                                        <Storyboard>
+                                                            <DoubleAnimation Storyboard.TargetName="AecExpandTriangle"
+                                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                             To="0" Duration="0:0:0.18"/>
+                                                        </Storyboard>
+                                                    </BeginStoryboard>
+                                                </Trigger.ExitActions>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
                             <CheckBox Grid.Column="1" IsChecked="{Binding EchoCancellationEnabled, Mode=TwoWay}"
-                                      ToolTip="{DynamicResource StrEchoCancellationTooltip}"/>
+                                      VerticalAlignment="Center" ToolTip="{DynamicResource StrEchoCancellationTooltip}"/>
                         </Grid>
+                        <StackPanel x:Name="AecDetailsPanel"
+                                    Visibility="{Binding IsChecked, ElementName=AecDetailsToggle, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="{DynamicResource StrAecStatus}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Column="1" Text="{Binding EchoCancellationStatus}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalAlignment="Center"/>
+                        </Grid>
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="{DynamicResource StrAecBackend}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Column="1" Text="{Binding EchoCancellationBackend}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalAlignment="Center"/>
+                        </Grid>
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="{DynamicResource StrAecReferenceDevice}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                            <ComboBox Grid.Column="1" Height="28"
+                                      ItemsSource="{Binding MonitorDevices}"
+                                      SelectedItem="{Binding SelectedAecReferenceDevice, Mode=TwoWay}"
+                                      DisplayMemberPath="Name"
+                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                      Background="{DynamicResource BgCardBrush}">
+                                <ComboBox.ItemContainerStyle>
+                                    <Style TargetType="ComboBoxItem">
+                                        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                        <Setter Property="Background" Value="{DynamicResource BgCardBrush}"/>
+                                    </Style>
+                                </ComboBox.ItemContainerStyle>
+                            </ComboBox>
+                        </Grid>
+                        <CheckBox Margin="0,8,0,0" Content="{DynamicResource StrAecAllowAggregate}" IsChecked="{Binding AllowAggregateAecReference, Mode=TwoWay}" ToolTip="{DynamicResource StrAecAllowAggregateTooltip}"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

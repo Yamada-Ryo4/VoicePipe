@@ -27,23 +27,30 @@ public sealed class MonitorOutput : IDisposable
     private bool _disposed;
     private readonly object _sync = new(); // ★ 串行化 Start/Stop/设备切换，防止多线程重叠创建/销毁 WasapiOut
 
-    // 监听目标设备 ID。空字符串 = 跟随系统默认播放设备。volatile：UI 线程改、Start 读。
+    // Empty means the system default. The setter only publishes intent; slow COM work
+    // is queued and every queued transition verifies it is still the newest request.
     private volatile string _targetDeviceId = "";
+    private int _targetDeviceEpoch;
 
-    /// <summary>设置监听输出目标设备 ID（空=系统默认）。若正在运行则自动重启切到新设备。</summary>
     public string TargetDeviceId
     {
         get => _targetDeviceId;
         set
         {
-            var v = value ?? "";
-            lock (_sync)
-            {
-                if (_targetDeviceId == v) return;
-                _targetDeviceId = v;
-                // 运行中切设备：重启输出链到新设备（在锁内调 StartLocked 避免与其它 Start/Stop 重叠）
-                if (_out != null) StartLocked();
-            }
+            var requested = value ?? "";
+            if (string.Equals(requested, _targetDeviceId, StringComparison.Ordinal)) return;
+            _targetDeviceId = requested;
+            int epoch = Interlocked.Increment(ref _targetDeviceEpoch);
+            _ = Task.Run(() => ApplyTargetDevice(epoch));
+        }
+    }
+
+    private void ApplyTargetDevice(int epoch)
+    {
+        lock (_sync)
+        {
+            if (_disposed || epoch != Volatile.Read(ref _targetDeviceEpoch)) return;
+            if (_out != null) StartLocked();
         }
     }
 

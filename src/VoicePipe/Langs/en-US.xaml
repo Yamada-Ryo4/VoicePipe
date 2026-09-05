@@ -40,7 +40,12 @@
     <sys:String x:Key="StrNoiseGateThreshold">Threshold</sys:String>
     <sys:String x:Key="StrDenoiseStrength">Strength</sys:String>
     <sys:String x:Key="StrEchoCancellation">Remove speaker echo</sys:String>
-    <sys:String x:Key="StrEchoCancellationTooltip">Automatically monitors all real playback devices and removes their acoustic pickup only from the selected microphone. Works in microphone passthrough and never mixes the reference audio into the output.</sys:String>
+    <sys:String x:Key="StrEchoCancellationTooltip">Removes selected playback-device acoustic pickup from the microphone; it never mixes reference audio into output.</sys:String>
+    <sys:String x:Key="StrAecStatus">AEC status</sys:String>
+    <sys:String x:Key="StrAecBackend">AEC backend</sys:String>
+    <sys:String x:Key="StrAecReferenceDevice">AEC reference device</sys:String>
+    <sys:String x:Key="StrAecAllowAggregate">Use broad system reference (advanced)</sys:String>
+    <sys:String x:Key="StrAecAllowAggregateTooltip">This can include unrelated playback routes. Prefer the actual speaker device.</sys:String>
     <sys:String x:Key="StrMonitor">Local Monitor</sys:String>
     <sys:String x:Key="StrMonitorEnable">Enable monitoring</sys:String>
     <sys:String x:Key="StrMonitorApp">Monitor app audio</sys:String>
