@@ -105,3 +105,5 @@ VoicePipe 使用 **Inno Setup** 将主程序与 VB-Cable 驱动打包成一个�
 
 本项目采用 [GNU AGPL v3.0](LICENSE) 协议开源。详细信息请参阅 LICENSE 文件。
 请注意：项目内附带的 VB-Cable 驱动安装器 (`deps/vbcable_extracted`) 受 VB-Audio 官方授权条款约束。
+
+https://vsllm.com/
