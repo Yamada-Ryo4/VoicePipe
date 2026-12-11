@@ -1,12 +1,19 @@
 namespace VoicePipe.Audio;
 
-/// <summary>Mic_Path 的 48 kHz 分帧器；AEC → RNNoise，生产路径仅输出完整帧。</summary>
+/// <summary>Mic_Path 的 48 kHz 分帧器；AEC → DeepFilterNet3，生产路径仅输出完整帧。</summary>
 internal sealed class MicrophoneFrameProcessor : IDisposable
 {
     public const int FrameSize = 480;
     private const int MaxRenderFramesPerDrain = 32;
+    private const int MaxRenderLeadFrames = 16;
+    internal const int RenderJitterGraceFrames = 2; // tolerate 20 ms async callback jitter without injecting fake silence
     internal const int MissingReferenceTailFrames = 30; // 300 ms, including a short acoustic tail
+    private const int MaxDryDelaySamples = FrameSize * 8;
     private readonly AecOutputTransition _aecTransition = new();
+    private readonly AecReferenceRecoveryGate _referenceRecovery = new();
+    private long _captureFrameSerial;
+    private bool _referenceChangedThisPacket;
+    private int _receivedReferenceCredits;
     private readonly float[] _transitionedAec = new float[FrameSize];
     private readonly float[] _silentRender = new float[FrameSize * 2];
     private bool _healthyAecOutput;
@@ -22,10 +29,12 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     private readonly float[] _inputAccum = new float[FrameSize];
     private readonly float[] _postAec = new float[FrameSize];
     private readonly float[] _denoised = new float[FrameSize];
-    private readonly float[] _previousDry = new float[FrameSize];
+    private readonly float[] _dryDelayRing = new float[MaxDryDelaySamples];
+    private int _dryDelayWritePos;
+    private int _dryDelayFilled;
     private readonly AecClockSynchronizer _clockSynchronizer = new();
     private readonly AecDelayStabilizer _delayStabilizer = new();
-    private readonly AecDiagnostics _diagnostics = new();
+    private readonly AecDiagnostics _diagnostics;
     private readonly AecDelayMode _delayMode;
     private readonly float[] _reference = new float[FrameSize * 2];
     private readonly float[] _readReference = new float[FrameSize * 2];
@@ -44,7 +53,6 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     private int _renderFrameCredits;
     private AudioPacketTiming _latestRenderTiming;
     private bool _latestRenderTimingReliable;
-    private bool _hasPreviousDry;
     private bool _wasProcessing;
     private bool _wasDenoising;
     private int _processedAecFrames;
@@ -64,8 +72,10 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     private int _dtDiagFrameCount;
 
     public bool DenoiseEnabled { get; set; }
-    public float DenoiseWetMix { get; set; } = 0.85f;
+    public float DenoiseWetMix { get; set; } = 1.0f;
+    public bool DenoiseInitializing => _denoiser.IsInitializing;
     public bool DenoiseAvailable => _denoiser.Available;
+    public string ActiveDenoiserName => _denoiser is DeepFilterNetFrameProcessor ? "DeepFilterNet3" : _denoiser.GetType().Name;
     public bool EchoCancellationEnabled { get; set; }
     public bool EchoCancellationAvailable => _echoCanceller.Available;
     public IAecReferenceProvider? ReferenceProvider { get; set; }
@@ -94,14 +104,16 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     internal double OutSumSq => _outSumSq;
 
     public MicrophoneFrameProcessor()
-        : this(new RnnoiseFrameProcessor(), CreateEchoCanceller(), AecDelayMode.NativeAuto, CreateEchoCanceller) { }
+        : this(new DeepFilterNetFrameProcessor(), CreateEchoCanceller(), AecDelayMode.NativeAuto, CreateEchoCanceller) { }
 
     internal MicrophoneFrameProcessor(IAudioFrameDenoiser denoiser)
         : this(denoiser, CreateEchoCanceller(), AecDelayMode.NativeAuto, CreateEchoCanceller) { }
 
     internal MicrophoneFrameProcessor(IAudioFrameDenoiser denoiser, IAudioFrameEchoCanceller echoCanceller,
-        AecDelayMode delayMode = AecDelayMode.NativeAuto, Func<IAudioFrameEchoCanceller>? recoveryFactory = null)
+        AecDelayMode delayMode = AecDelayMode.NativeAuto, Func<IAudioFrameEchoCanceller>? recoveryFactory = null,
+        AecDiagnostics? diagnostics = null)
     {
+        _diagnostics = diagnostics ?? new AecDiagnostics();
         _denoiser = denoiser;
         _echoCanceller = echoCanceller;
         _delayMode = delayMode;
@@ -157,14 +169,13 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     {
         if (len < 0 || len > buffer.Length) throw new ArgumentOutOfRangeException(nameof(len));
         if (_disposed || len == 0) return false;
-        if (hasDiscontinuity) ResetLocked();
+        if (hasDiscontinuity) HandleMicDiscontinuityLocked();
         ObserveRecovery();
         bool active = DenoiseEnabled && _denoiser.Available ||
             ReferenceProvider?.ChannelCount > 0 && (_echoCanceller.Available || EchoCancellationEnabled);
         if (active != _wasProcessing)
         {
             ClearFrameState();
-            _denoiser.Reset();
             if (_wasProcessing) ResetReferenceState(resetNative: true);
             _wasProcessing = active;
         }
@@ -172,11 +183,14 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         if (denoising != _wasDenoising)
         {
             _denoiser.Reset();
-            _hasPreviousDry = false;
-            Array.Clear(_previousDry);
+            ClearDryDelayLocked();
             _wasDenoising = denoising;
         }
-        if (!active) Volatile.Write(ref _status, _echoCanceller.Available ? "NoReference" : "Failed");
+        if (!active)
+        {
+            _referenceRecovery.OnMissingReference();
+            Volatile.Write(ref _status, _echoCanceller.Available ? "NoReference" : "Failed");
+        }
         return active;
     }
 
@@ -202,6 +216,10 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
             _inputCount += take;
             index += take;
             if (_inputCount != FrameSize) continue;
+            // In multi-frame capture packets (e.g. 20 ms buffers), check for newly arrived
+            // render frames before subsequent frames so recovery/streaming does not falsely starve.
+            if (index > take && _echoCanceller is IStreamingAudioEchoCanceller && _receivedReferenceCredits == 0)
+                DrainRenderFrames();
             UpdateMicrophoneTiming(_inputDevicePosition, _inputQpcPosition100Ns, _inputTimestampReliable);
             ProcessCompleteFrame();
             _inputCount = 0;
@@ -216,6 +234,12 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
 
     private void ProcessCompleteFrame()
     {
+        if (_echoCanceller is IStreamingAudioEchoCanceller)
+        {
+            if (_receivedReferenceCredits > 0) _receivedReferenceCredits--;
+            else if (_referenceRecovery.IsRecovering) _referenceRecovery.OnMissingReference();
+        }
+        _captureFrameSerial++;
         _healthyAecOutput = false;
         _aecOutputSelected = TryApplyAec();
         if (_echoCanceller is IStreamingAudioEchoCanceller)
@@ -230,10 +254,25 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         {
             _denoiser.ProcessFrame(_postAec, _denoised);
             float wet = _denoiser.Available ? Math.Clamp(DenoiseWetMix, 0, 1) : 0;
-            for (int i = 0; i < FrameSize; i++)
-                _pending[_pendingCount + i] = _denoised[i] * wet + (_hasPreviousDry ? _previousDry[i] : 0) * (1 - wet);
-            Array.Copy(_postAec, _previousDry, FrameSize);
-            _hasPreviousDry = true;
+            int delay = Math.Clamp(_denoiser.DelaySamples, 0, MaxDryDelaySamples - 1);
+            if (delay == 0)
+            {
+                for (int i = 0; i < FrameSize; i++)
+                    _pending[_pendingCount + i] = _denoised[i] * wet + _postAec[i] * (1 - wet);
+            }
+            else
+            {
+                for (int i = 0; i < FrameSize; i++)
+                {
+                    float dry = _dryDelayFilled >= delay
+                        ? _dryDelayRing[(_dryDelayWritePos - delay + MaxDryDelaySamples) % MaxDryDelaySamples]
+                        : 0f;
+                    _pending[_pendingCount + i] = _denoised[i] * wet + dry * (1 - wet);
+                    _dryDelayRing[_dryDelayWritePos] = _postAec[i];
+                    _dryDelayWritePos = (_dryDelayWritePos + 1) % MaxDryDelaySamples;
+                    if (_dryDelayFilled < MaxDryDelaySamples) _dryDelayFilled++;
+                }
+            }
         }
         else Array.Copy(_postAec, 0, _pending, _pendingCount, FrameSize);
         _diagnostics.PushPipeline(_inputAccum, _postAec, _pending, _pendingCount,
@@ -245,16 +284,30 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
     private void DrainRenderFrames()
     {
         _renderFramesDrained = 0;
+        _referenceChangedThisPacket = false;
         var provider = ReferenceProvider;
-        if (provider == null || provider.ChannelCount <= 0 || !_echoCanceller.Available) return;
+        if (provider == null || provider.ChannelCount <= 0 || !_echoCanceller.Available)
+        {
+            _referenceRecovery.OnMissingReference();
+            return;
+        }
         int limit = Math.Clamp(provider.MaxFramesPerRead, 1, MaxRenderFramesPerDrain);
+        if (!_referenceRecovery.IsRecovering)
+            limit = Math.Min(limit, Math.Max(0, MaxRenderLeadFrames - _renderFrameCredits));
         for (int i = 0; i < limit; i++)
         {
             if (!ReadReferenceFrame(provider)) break;
+            _receivedReferenceCredits = Math.Min(MaxRenderFramesPerDrain, _receivedReferenceCredits + 1);
+            if (_referenceRecovery.IsRecovering)
+            {
+                if (_referenceChangedThisPacket || !_referenceRecovery.OnReferenceFrame(_captureFrameSerial)) continue;
+                ResetReferenceState(resetNative: true, reason: "ReferenceRecovered");
+                if (_echoCanceller.ReferenceChannels != _referenceChannels) _echoCanceller.Configure(_referenceChannels);
+            }
             if (_reprimeAfterReferenceGap)
             {
                 // Unknown render loss is not a known silent timeline. Re-anchor only when real reference resumes.
-                _echoCanceller.Reset();
+                ResetNativeEchoCanceller("MissingReferenceResumed");
                 _reprimeAfterReferenceGap = false;
                 _renderFrameCredits = 0;
                 _processedAecFrames = 0;
@@ -277,7 +330,9 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         int before = provider.Generation;
         int channels = provider.ChannelCount;
         if (channels is < 1 or > 2) return false;
-        if (!provider.TryReadFrame(_readReference, FrameSize))
+        bool ready = provider.TryReadFrame(_readReference, FrameSize);
+        _diagnostics.RecordReferenceRead(provider.LastReadDiagnostics);
+        if (!ready)
         {
             int afterEmptyRead = provider.Generation;
             if (_referenceGeneration != int.MinValue && afterEmptyRead != _referenceGeneration)
@@ -290,14 +345,14 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         if (_referenceGeneration == int.MinValue)
         {
             _referenceGeneration = before;
-            if (generation != before) ResetEchoCancellerForGeneration(generation);
+            if (generation != before) ResetEchoCancellerForGeneration(generation, initial: true);
         }
         else if (_referenceGeneration != generation) ResetEchoCancellerForGeneration(generation);
         _referenceChannels = channels;
         Array.Copy(_readReference, _reference, FrameSize * channels);
         _latestRenderTimingReliable = provider.TryGetLastPacketTiming(out _latestRenderTiming);
-        if (_echoCanceller.ReferenceChannels != channels) _echoCanceller.Configure(channels);
-        return _echoCanceller.Available && _echoCanceller.ReferenceChannels == channels;
+        if (!_referenceRecovery.IsRecovering && _echoCanceller.ReferenceChannels != channels) _echoCanceller.Configure(channels);
+        return _echoCanceller.Available && (_referenceRecovery.IsRecovering || _echoCanceller.ReferenceChannels == channels);
     }
 
     private bool TryApplyAec()
@@ -315,6 +370,11 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
             Volatile.Write(ref _status, "NoReference");
             return false;
         }
+        if (_referenceRecovery.IsRecovering && _echoCanceller is IStreamingAudioEchoCanceller)
+        {
+            SetReferenceRecovering();
+            return false;
+        }
         if (_echoCanceller is IStreamingAudioEchoCanceller streaming)
         {
             bool currentGeneration = _referenceGeneration == provider.Generation;
@@ -330,8 +390,11 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
             bool retainTail = _captureFramesWithoutRender <= MissingReferenceTailFrames;
             if (!hasRenderFrame)
             {
-                // Zero only pads bounded missing render time; it never repeats old program audio or counts as a received packet.
-                streaming.ProcessRenderFrame(_silentRender, _referenceChannels);
+                // Tolerate brief 1-2 frame async callback jitter without injecting fake zero
+                // frames into AEC3's render FIFO (which would permanently shift its timeline
+                // once the late real render packet arrives). Pad silence only beyond jitter grace.
+                if (_captureFramesWithoutRender > RenderJitterGraceFrames)
+                    streaming.ProcessRenderFrame(_silentRender, _referenceChannels);
                 _referenceState = retainTail ? "MissingTail" : "MissingBypass";
                 if (!retainTail) _reprimeAfterReferenceGap = true;
             }
@@ -347,11 +410,33 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         }
         else
         {
+            _referenceChangedThisPacket = false;
             if (!ReadReferenceFrame(provider))
             {
-                Volatile.Write(ref _status, "NoReference");
+                _referenceRecovery.OnMissingReference();
+                if (_referenceRecovery.IsRecovering) SetReferenceRecovering();
+                else
+                {
+                    _referenceState = "Unavailable";
+                    _captureFramesWithoutRender = Math.Min(_captureFramesWithoutRender + 1, 10000);
+                    Volatile.Write(ref _status, "NoReference");
+                }
                 return false;
             }
+            if (_referenceRecovery.IsRecovering)
+            {
+                if (_referenceChangedThisPacket || !_referenceRecovery.OnReferenceFrame(_captureFrameSerial))
+                {
+                    SetReferenceRecovering();
+                    return false;
+                }
+                ResetReferenceState(resetNative: true, reason: "ReferenceRecovered");
+                if (_echoCanceller.ReferenceChannels != _referenceChannels) _echoCanceller.Configure(_referenceChannels);
+            }
+            double energy = 0;
+            for (int i = 0; i < FrameSize * _referenceChannels; i++) energy += _reference[i] * _reference[i];
+            _referenceState = energy / (FrameSize * _referenceChannels) < 1e-12 ? "Silent" : "Active";
+            _captureFramesWithoutRender = 0;
             Array.Copy(_reference, _legacyReference, FrameSize * _referenceChannels);
             ObserveDelay(provider);
             _echoCanceller.ProcessFrame(_inputAccum, _legacyReference, _referenceChannels, _postAec);
@@ -372,6 +457,13 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         Volatile.Write(ref _status, _processedAecFrames < 50 ? "WarmingUp" : "Active");
         CollectDiagnostics(_inputAccum, _reference, _postAec, _referenceChannels);
         return EchoCancellationEnabled;
+    }
+
+    private void SetReferenceRecovering()
+    {
+        _referenceState = "Recovering";
+        _captureFramesWithoutRender = Math.Min(_captureFramesWithoutRender + 1, 10000);
+        Volatile.Write(ref _status, "Recovering");
     }
 
     private void ObserveDelay(IAecReferenceProvider provider)
@@ -412,19 +504,27 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         _diagnostics.Push(mic, reference, output, channels, _referenceGeneration);
     }
 
-    private void ResetEchoCancellerForGeneration(int generation)
+    private void ResetEchoCancellerForGeneration(int generation, bool initial = false)
     {
         _referenceGeneration = generation;
-        ResetReferenceState(resetNative: true);
+        _referenceChangedThisPacket = true;
+        bool resetNative = initial || _referenceRecovery.OnDiscontinuity(_captureFrameSerial);
+        ResetReferenceState(resetNative, "ReferenceDiscontinuity");
         if (_inputTimestampReliable)
             _clockSynchronizer.UpdateMicrophoneTiming(new AudioPacketTiming(_inputDevicePosition, _inputQpcPosition100Ns, 0), true);
     }
 
-    private void ResetReferenceState(bool resetNative)
+    private void ResetNativeEchoCanceller(string reason)
+    {
+        _diagnostics.RecordAecReset(reason);
+        _echoCanceller.Reset();
+    }
+
+    private void ResetReferenceState(bool resetNative, string reason = "ProcessorReset")
     {
         _clockSynchronizer.Reset();
         _delayStabilizer.Reset();
-        if (resetNative) _echoCanceller.Reset();
+        if (resetNative) ResetNativeEchoCanceller(reason);
         _hasRenderHistory = false;
         _reprimeAfterReferenceGap = false;
         _renderFramesDrained = 0;
@@ -433,6 +533,7 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         _healthyAecOutput = false;
         _aecTransition.Reset();
         _renderFrameCredits = 0;
+        _receivedReferenceCredits = 0;
         _latestRenderTimingReliable = false;
         _captureFramesWithoutRender = 0;
         _processedAecFrames = 0;
@@ -472,6 +573,7 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
                 _echoCanceller = replacement;
                 _ = Task.Run(old.Dispose);
                 _referenceGeneration = int.MinValue;
+                _referenceRecovery.Reset();
                 ResetReferenceState(resetNative: false);
             }
             else
@@ -488,13 +590,32 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         if (_pending.Length < needed) Array.Resize(ref _pending, Math.Max(needed, _pending.Length * 2));
     }
 
+    private void ClearDryDelayLocked()
+    {
+        _dryDelayWritePos = 0;
+        _dryDelayFilled = 0;
+        Array.Clear(_dryDelayRing);
+    }
+
     private void ClearFrameState()
     {
         _inputCount = _pendingCount = 0;
-        _hasPreviousDry = false;
         _inputTimestampReliable = false;
         Array.Clear(_inputAccum);
-        Array.Clear(_previousDry);
+        ClearDryDelayLocked();
+    }
+
+    private void HandleMicDiscontinuityLocked()
+    {
+        ClearFrameState();
+        _inputDevicePosition = _inputQpcPosition100Ns = 0;
+        _referenceGeneration = int.MinValue;
+        _referenceRecovery.Reset();
+        _captureFrameSerial = 0;
+        _referenceChangedThisPacket = false;
+        // Keep _wasProcessing/_wasDenoising and RNNoise GRU state intact so a brief
+        // mic packet glitch does not trigger 3x native denoiser resets on the audio thread.
+        ResetReferenceState(resetNative: true, reason: "MicDiscontinuity");
     }
 
     private void ResetLocked()
@@ -502,6 +623,9 @@ internal sealed class MicrophoneFrameProcessor : IDisposable
         ClearFrameState();
         _inputDevicePosition = _inputQpcPosition100Ns = 0;
         _referenceGeneration = int.MinValue;
+        _referenceRecovery.Reset();
+        _captureFrameSerial = 0;
+        _referenceChangedThisPacket = false;
         _wasProcessing = _wasDenoising = false;
         _denoiser.Reset();
         ResetReferenceState(resetNative: true);

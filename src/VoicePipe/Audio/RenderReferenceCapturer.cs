@@ -6,7 +6,7 @@ namespace VoicePipe.Audio;
 /// <summary>Captures one routed physical render endpoint, retaining its first two channels.</summary>
 internal sealed class RenderReferenceCapturer : IDisposable
 {
-    private readonly MMDevice _device;
+    private readonly MMDevice? _device;
     private readonly RenderReferenceChannel _channel;
     private TimestampedWasapiCapture? _capture;
     private float[] _floatBuffer = new float[8192];
@@ -18,6 +18,8 @@ internal sealed class RenderReferenceCapturer : IDisposable
     private int _sourceRate;
     private long _outputFramesProduced;
     private long _sourceFramesProcessed;
+    private RenderPacketContinuity _packetContinuity;
+    private RenderReferenceEvents _pendingSourceEvents;
     private bool _disposed;
 
     internal event EventHandler<string>? CaptureStopped;
@@ -28,9 +30,12 @@ internal sealed class RenderReferenceCapturer : IDisposable
         _channel = channel;
     }
 
+    internal RenderReferenceCapturer(RenderReferenceChannel channel) => _channel = channel;
+
     public void Start()
     {
         if (_disposed || _capture != null) return;
+        if (_device == null) throw new InvalidOperationException("No render endpoint was supplied.");
         var capture = new TimestampedWasapiCapture(_device, loopback: true);
         if (capture.WaveFormat.Channels is < 1 or > 2)
         {
@@ -43,7 +48,9 @@ internal sealed class RenderReferenceCapturer : IDisposable
         capture.StartRecording();
     }
 
-    private void OnDataAvailable(object? sender, WasapiCapturePacket packet)
+    private void OnDataAvailable(object? sender, WasapiCapturePacket packet) => ProcessPacket(packet);
+
+    internal void ProcessPacket(WasapiCapturePacket packet)
     {
         if (_disposed || packet.BytesRecorded <= 0) return;
         int sampleCount = ConvertToFloat(packet.Buffer, packet.BytesRecorded, packet.Format);
@@ -66,16 +73,27 @@ internal sealed class RenderReferenceCapturer : IDisposable
         }
 
         bool discontinuity = packet.HasDiscontinuity;
+        bool formatChanged = _sourceRate != 0 && _sourceRate != packet.Format.SampleRate;
+        if (formatChanged) _packetContinuity = default;
+        var sourceEvents = _packetContinuity.Observe(sourceFrames, packet.Format.SampleRate,
+            packet.DevicePosition, packet.QpcPosition100Ns, !packet.HasTimestampError, discontinuity);
+        if (formatChanged)
+            sourceEvents = sourceEvents with { PositionGaps = sourceEvents.PositionGaps + 1,
+                LastIssue = sourceEvents.LastIssue | RenderReferenceIssue.DevicePositionGap };
+        _pendingSourceEvents = RenderPacketContinuity.Accumulate(_pendingSourceEvents, sourceEvents);
         if (packet.Format.SampleRate == AudioFormat.SampleRate)
         {
+            _sourceRate = packet.Format.SampleRate;
+            _leftResampler = _rightResampler = null;
             EnsureInterleaved(sourceFrames);
             Interleave(sourceFrames, _left, _right);
             _channel.WriteInterleaved(_interleaved, sourceFrames * 2, 2,
-                packet.DevicePosition, packet.QpcPosition100Ns, !packet.HasTimestampError, discontinuity);
+                packet.DevicePosition, packet.QpcPosition100Ns, !packet.HasTimestampError && packet.QpcPosition100Ns != 0,
+                discontinuity, _pendingSourceEvents);
+            _pendingSourceEvents = default;
             return;
         }
-
-        if (_leftResampler == null || _sourceRate != packet.Format.SampleRate || discontinuity)
+        if (_leftResampler == null || formatChanged || sourceEvents.NativeDiscontinuities > 0 || sourceEvents.PositionGaps > 0)
         {
             _leftResampler = new StreamingLinearResampler(packet.Format.SampleRate, AudioFormat.SampleRate);
             _rightResampler = new StreamingLinearResampler(packet.Format.SampleRate, AudioFormat.SampleRate);
@@ -104,7 +122,9 @@ internal sealed class RenderReferenceCapturer : IDisposable
             ? packet.QpcPosition100Ns + (ulong)qpcOffset100Ns
             : packet.QpcPosition100Ns >= (ulong)-qpcOffset100Ns ? packet.QpcPosition100Ns - (ulong)-qpcOffset100Ns : 0;
         _channel.WriteInterleaved(_interleaved, outputFrames * 2, 2,
-            outputPosition, outputQpc, !packet.HasTimestampError, discontinuity);
+            outputPosition, outputQpc, !packet.HasTimestampError && packet.QpcPosition100Ns != 0,
+            discontinuity, _pendingSourceEvents);
+        _pendingSourceEvents = default;
     }
 
     private void Interleave(int frames, float[] left, float[] right)
@@ -180,6 +200,6 @@ internal sealed class RenderReferenceCapturer : IDisposable
             try { capture.StopRecording(); } catch { }
             try { capture.Dispose(); } catch { }
         }
-        try { _device.Dispose(); } catch { }
+        try { _device?.Dispose(); } catch { }
     }
 }

@@ -24,8 +24,8 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     //   由独立的 MonitorProvider + WasapiOut（默认设备）拉取。绝不影响 VB-Cable 的 10ms 低延迟。
     private readonly RingBuffer _monitorBuffer = new(AudioFormat.SampleRate * AudioFormat.Channels * 100 / 1000);
 
-    // 麦克风降噪：RNNoise（RNN 神经网络）实时人声降噪，仅作用于 Mic_Path。
-    // 在 FeedMic 中 Resample 到统一采样率（48000）立体声之后、写入 _micBuffer 之前原地处理。
+    // 麦克风降噪：DeepFilterNet3 神经网络实时人声降噪，仅作用于 Mic_Path。
+    // 在 FeedMic 中 Resample 到统一采样率（48000）立体声之后、写入 _micBuffer 之前处理。
     // 关闭时为纯直通；原生库不可用时自动降级为直通。App_Path 永不经过。(Req 4.4/4.9)
     private readonly MicrophoneFrameProcessor _micProcessor = new();
 
@@ -113,8 +113,14 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         set => _micProcessor.DenoiseEnabled = value;
     }
 
-    /// <summary>原生 RNNoise 库是否可用（不可用时降噪开关无效，UI 可据此提示）。</summary>
+    /// <summary>原生降噪后端（DeepFilterNet3）是否正在后台预热初始化。</summary>
+    public bool DenoiseInitializing => _micProcessor.DenoiseInitializing;
+
+    /// <summary>原生降噪后端（DeepFilterNet3）是否可用（不可用时降噪开关无效，UI 可据此提示）。</summary>
     public bool DenoiseAvailable => _micProcessor.DenoiseAvailable;
+
+    /// <summary>当前激活的降噪引擎名称（DeepFilterNet3）。</summary>
+    public string ActiveDenoiserName => _micProcessor.ActiveDenoiserName;
 
     /// <summary>降噪强度（干湿混合比，0~1）。仅 Mic_Path。</summary>
     public float DenoiseStrength
@@ -478,6 +484,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         _micBuffer.Clear();
         _monitorBuffer.Clear(); // ★ 清监听缓冲，切换/重启时避免残留
         _micResampler?.Reset();
+        _micResamplerHasEpoch = false;
         _micProcessor.Reset(); // 清 AEC/RNNoise 跨帧状态，避免切麦残留
     }
 
@@ -486,6 +493,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     {
         _micBuffer.Clear();
         _micResampler?.Reset();
+        _micResamplerHasEpoch = false;
         _micProcessor.Reset();
     }
 

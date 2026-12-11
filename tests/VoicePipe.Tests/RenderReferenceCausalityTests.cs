@@ -52,8 +52,9 @@ public class RenderReferenceCausalityTests
             10_000, 30_000_000, timestampReliable: true);
         var output = new float[MicrophoneFrameProcessor.FrameSize];
 
-        Assert.Equal(RenderReferenceReadStatus.Discontinuity, channel.ReadFrameDetailed(output, 0, output.Length, 0, 1).Status);
-        Assert.True(channel.ReadFrameDetailed(output, 0, output.Length, 0, 1).IsReady);
+        var result = channel.ReadFrameDetailed(output, 0, output.Length, 0, 1);
+        Assert.Equal(RenderReferenceReadStatus.Discontinuity, result.Status);
+        Assert.True(result.IsReady);
         Assert.All(output, sample => Assert.Equal(0.9f, sample));
     }
 

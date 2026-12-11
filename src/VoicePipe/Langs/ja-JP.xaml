@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">VoicePipe を表示</sys:String>
     <sys:String x:Key="StrTrayExit">終了</sys:String>
     <sys:String x:Key="StrNoiseGate">ノイズ低減</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">RNNoise ニューラルネットワークによるリアルタイム人声ノイズ低減。マイク経路のみ作用し、アプリ音声には影響しません。強度スライダーでドライ/ウェットを混合(0=原音そのまま、1=最大抑制)。録音スレッド内インライン処理のため遅延への影響はほぼなし。</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 ニューラルネットワークによるリアルタイム人声ノイズ低減。マイク経路のみ作用し、アプリ音声には影響しません。強度スライダーでドライ/ウェットを混合します（0=原音、1=最大抑制）。</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">ノイズ低減を有効化（マイクのみ）</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">しきい値</sys:String>
     <sys:String x:Key="StrDenoiseStrength">強度</sys:String>

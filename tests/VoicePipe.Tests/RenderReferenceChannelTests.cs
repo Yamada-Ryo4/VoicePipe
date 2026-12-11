@@ -62,9 +62,13 @@ public class RenderReferenceChannelTests
         channel.Write(Enumerable.Repeat(.1f, 480).ToArray(), 480);
         channel.Write(Enumerable.Repeat(.9f, 480).ToArray(), 480, 480, 20_000_000, true, true);
         var output = new float[480];
-        Assert.Equal(RenderReferenceReadStatus.Discontinuity, channel.ReadFrameDetailed(output, 0, 480, 0, 1).Status);
-        Assert.True(channel.ReadFrameDetailed(output, 0, 480, 0, 1).IsReady);
+        var result = channel.ReadFrameDetailed(output, 0, 480, 0, 1);
+        Assert.Equal(RenderReferenceReadStatus.Discontinuity, result.Status);
+        Assert.True(result.IsReady);
+        Assert.Equal(1, result.Events.NativeDiscontinuities);
+        Assert.Equal(480, result.Events.DroppedFrames);
         Assert.All(output, x => Assert.Equal(.9f, x));
+        Assert.Equal(RenderReferenceReadStatus.Rebuffering, channel.ReadFrameDetailed(output, 0, 480, 0, 1).Status);
     }
 
     [Fact]

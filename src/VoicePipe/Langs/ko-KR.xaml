@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">VoicePipe 표시</sys:String>
     <sys:String x:Key="StrTrayExit">종료</sys:String>
     <sys:String x:Key="StrNoiseGate">노이즈 제거</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">RNNoise 신경망 기반 실시간 음성 노이즈 제거. 마이크 경로에만 작용하며 앱 오디오에는 영향이 없습니다. 강도 슬라이더는 드라이/웻 믹스를 조절합니다(0=원음 그대로, 1=최대 억제). 녹음 스레드 내 인라인 처리로 지연에 영향이 거의 없습니다.</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 신경망 기반 실시간 음성 노이즈 제거. 마이크 경로에만 작용하며 앱 오디오에는 영향이 없습니다. 강도 슬라이더로 드라이/웻 믹스를 조절합니다(0=원음, 1=최대 억제).</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">노이즈 제거 활성화 (마이크 전용)</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">임계값</sys:String>
     <sys:String x:Key="StrDenoiseStrength">강도</sys:String>

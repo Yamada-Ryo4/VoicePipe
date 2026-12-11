@@ -54,10 +54,14 @@ public class SystemRenderReferenceManagerReadStatusTests
 
             var discontinuous = Packet(MicrophoneFrameProcessor.FrameSize, discontinuity: true, qpc: 20_000_000);
             endpoint.WriteInterleaved(discontinuous.Samples, discontinuous.Count, 2, discontinuous.DevicePosition, discontinuous.QpcPosition100Ns, discontinuous.TimestampReliable, true);
+            Assert.True(manager.TryReadFrame(frame, MicrophoneFrameProcessor.FrameSize));
+            Assert.Equal(generation + 1, manager.Generation);
+            Assert.All(frame, sample => Assert.Equal(.1f, sample));
+            Assert.Equal(1, manager.LastReadDiagnostics.Events.NativeDiscontinuities);
+            Assert.Equal("requested", manager.LastReadDiagnostics.SourceId);
             Assert.False(manager.TryReadFrame(frame, MicrophoneFrameProcessor.FrameSize));
             Assert.Equal(generation + 1, manager.Generation);
-            Assert.True(manager.TryReadFrame(frame, MicrophoneFrameProcessor.FrameSize));
-            Assert.All(frame, sample => Assert.Equal(.1f, sample));
+            Assert.Equal(0, manager.LastReadDiagnostics.Events.NativeDiscontinuities);
         }
         finally { manager.Dispose(); }
     }

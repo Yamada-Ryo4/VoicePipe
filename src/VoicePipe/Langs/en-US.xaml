@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">Show VoicePipe</sys:String>
     <sys:String x:Key="StrTrayExit">Exit</sys:String>
     <sys:String x:Key="StrNoiseGate">Noise Reduction</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">RNNoise neural-network voice denoiser. Microphone path only — App audio is untouched. The strength slider blends dry/wet (0 = original voice, 1 = maximum suppression). Inline processing on the capture thread, latency essentially unchanged.</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 neural-network real-time voice denoiser. Microphone path only — App audio is untouched. The strength slider blends dry/wet (0 = original voice, 1 = maximum suppression).</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">Enable noise reduction (microphone only)</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">Threshold</sys:String>
     <sys:String x:Key="StrDenoiseStrength">Strength</sys:String>

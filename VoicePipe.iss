@@ -5,7 +5,7 @@
 ; ══════════════════════════════════════════════════════════════════
 
 #define AppName      "VoicePipe"
-#define AppVersion   "1.2.55"
+#define AppVersion   "1.2.56"
 #define AppPublisher "Yamada Ryo"
 #define AppExeName   "VoicePipe.exe"
 #define AppId        "{{B4F2A3C1-E71D-4B8A-9D5F-A1C23E45F678}"
@@ -98,6 +98,10 @@ Filename: "{app}\{#AppExeName}"; \
 [UninstallRun]
 ; 卸载 VoicePipe 时不卸载 VB-Cable
 ; （其他软件可能也在使用，如需卸载请在控制面板手动操作）
+
+[InstallDelete]
+; 覆盖升级时清理旧版本（<=1.2.55）遗留的 RNNoise 原生库
+Type: files; Name: "{app}\rnnoise.dll"
 
 [UninstallDelete]
 ; 卸载 VoicePipe 时清理常驻的 VB-Cable 卸载器目录

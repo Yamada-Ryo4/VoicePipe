@@ -53,6 +53,9 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
     private bool _enabled;
     private bool _disposed;
     private int _generation;
+    private long _pendingRouteChanges;
+    private long _pendingSourceChanges;
+    private AecReferenceReadDiagnostics _lastReadDiagnostics;
     private int _aggregateTargetPid;
     private string _referenceDeviceId = string.Empty;
     private string? _defaultRenderDeviceId;
@@ -113,6 +116,7 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
     public int ChannelCount => _channelCount;
     public int MaxFramesPerRead => 32;
     public int Generation => Volatile.Read(ref _generation);
+    public AecReferenceReadDiagnostics LastReadDiagnostics => _lastReadDiagnostics;
     internal int FirstReadyLogCount => 0;
     internal int LastFirstReadyGeneration => Generation;
 
@@ -195,6 +199,7 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
         _endpointFailureReason = null;
         _currentSource = null;
         _currentSourceName = null;
+        Interlocked.Increment(ref _pendingRouteChanges);
         Interlocked.Increment(ref _generation);
     }
 
@@ -342,7 +347,11 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
             var scratch = new float[8192];
             var bound = candidate;
             int failedDuringStart = 0;
-            candidate.SamplesAvailable += (_, packet) => WriteAggregatePacket(channel, scratch, packet);
+            candidate.SamplesAvailable += (_, packet) =>
+            {
+                if (scratch.Length < packet.Count) scratch = new float[packet.Count];
+                WriteAggregatePacket(channel, scratch, packet);
+            };
             candidate.CaptureFailed += (_, _) =>
             {
                 Interlocked.Exchange(ref failedDuringStart, 1);
@@ -422,6 +431,9 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
         if (packet.Count % 2 != 0) return;
         if (scratch.Length < packet.Count) Array.Resize(ref scratch, packet.Count);
         Array.Copy(packet.Samples, 0, scratch, 0, packet.Count);
+        // Keep standby aggregate channel from overflowing at 500 ms while primary endpoint is active.
+        if (!ReferenceEquals(boundChannel, _currentSource) && boundChannel.BufferedSamples >= MicrophoneFrameProcessor.FrameSize * 3)
+            boundChannel.ResetToLatestWindow(MicrophoneFrameProcessor.FrameSize * 2);
         boundChannel.WriteInterleaved(scratch, packet.Count, 2, packet.DevicePosition, packet.QpcPosition100Ns, packet.TimestampReliable, packet.HasDiscontinuity);
     }
 
@@ -441,6 +453,8 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
         {
             if (pid != _appFallbackPid || !ReferenceEquals(channel, _appFallbackChannel)) return;
         }
+        if (!ReferenceEquals(channel, _currentSource) && channel.BufferedSamples >= MicrophoneFrameProcessor.FrameSize * 3)
+            channel.ResetToLatestWindow(MicrophoneFrameProcessor.FrameSize * 2);
         channel.WriteInterleaved(scratch, packet.Count, 2, packet.DevicePosition, packet.QpcPosition100Ns, packet.TimestampReliable, packet.HasDiscontinuity);
     }
 
@@ -455,12 +469,20 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
 
     public bool TryReadFrame(float[] interleaved, int frameSize)
     {
+        _lastReadDiagnostics = default;
         if (!_enabled || _channelCount != 2 || interleaved.Length < frameSize * 2) return false;
         var source = SelectRoutedSource();
-        if (source == null) { Array.Clear(interleaved, 0, frameSize * 2); return false; }
+        if (source == null)
+        {
+            _lastReadDiagnostics = new(RouteChanges: Interlocked.Exchange(ref _pendingRouteChanges, 0));
+            Array.Clear(interleaved, 0, frameSize * 2);
+            return false;
+        }
         if (!ReferenceEquals(source, _currentSource)) UpdateCurrentSource(source);
         var result = source.ReadInterleavedFrame(interleaved, 0, frameSize);
         if (result.Status == RenderReferenceReadStatus.Discontinuity) Interlocked.Increment(ref _generation);
+        _lastReadDiagnostics = new(source.DeviceId, source.DeviceName, result.Events, result.BufferedSamples,
+            Interlocked.Exchange(ref _pendingSourceChanges, 0), Interlocked.Exchange(ref _pendingRouteChanges, 0));
         if (!result.IsReady) { Array.Clear(interleaved, 0, frameSize * 2); return false; }
         return true;
     }
@@ -481,7 +503,14 @@ internal sealed class SystemRenderReferenceManager : IAecReferenceProvider, IDis
 
     private void UpdateCurrentSource(RenderReferenceChannel source)
     {
-        if (!ReferenceEquals(_currentSource, source)) Interlocked.Increment(ref _generation);
+        if (!ReferenceEquals(_currentSource, source))
+        {
+            // Never dump hundreds of milliseconds of stale standby audio when switching sources.
+            if (source.BufferedSamples > MicrophoneFrameProcessor.FrameSize * 2)
+                source.ResetToLatestWindow(MicrophoneFrameProcessor.FrameSize * 2);
+            Interlocked.Increment(ref _generation);
+            Interlocked.Increment(ref _pendingSourceChanges);
+        }
         _currentSource = source;
         _currentSourceName = source.DeviceName;
     }

@@ -20,7 +20,8 @@ public class AppSettings
     public bool   AutoStartBoot      { get; set; } = false; // Req 5 (registry Run entry mirror)
     public bool   NoiseGateEnabled   { get; set; } = false; // Req 4.5/4.8 default OFF
     public float  NoiseGateThreshold { get; set; } = 0.02f; // Req 4.7 linear amplitude (~ -34 dBFS)
-    public float  DenoiseStrength    { get; set; } = 0.85f; // 降噪干湿混合比 0~1（1=最彻底，0=纯原声）。默认 0.85 缓解人声发空
+    public float  DenoiseStrength      { get; set; } = 1.0f;  // DeepFilterNet3 降噪干湿混合比 0~1（1=最彻底去噪，0=纯原声）
+    public int    DenoiseEngineVersion { get; set; } = 0;     // 0=旧版默认(0.85)待迁移，1=已迁移至 DeepFilterNet3(1.0)
     public bool   EchoCancellationEnabled { get; set; } = false; // 自动捕获真实播放端点，仅对选中麦克风做 AEC
     public string AecReferenceDeviceId { get; set; } = ""; // 空=系统默认播放端点
     public bool   AllowAggregateAecReference { get; set; } = false; // 聚合系统参考会包含无关播放，仅显式选择时启用
@@ -118,6 +119,14 @@ public class AppSettings
         {
             if (!File.Exists(path)) return false;
             settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new();
+            if (settings.DenoiseEngineVersion < 1)
+            {
+                // 从 1.2.55 及更早版本升级时，将旧 RNNoise 默认强度 0.85 自动迁移到 DeepFilterNet3 的 1.0；
+                // 若用户曾主动调为其他自定义数值，则保留用户的设置。
+                if (MathF.Abs(settings.DenoiseStrength - 0.85f) < 0.001f)
+                    settings.DenoiseStrength = 1.0f;
+                settings.DenoiseEngineVersion = 1;
+            }
             return true;
         }
         catch (Exception ex)
@@ -133,6 +142,7 @@ public class AppSettings
     /// </summary>
     internal void Save(string path)
     {
+        if (DenoiseEngineVersion < 1) DenoiseEngineVersion = 1;
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {

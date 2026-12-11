@@ -17,13 +17,21 @@ public sealed class FormalReleaseBaselineTests
         "EndpointMetadataReader.cs", "LoopbackCapturer.cs", "MicCapturer.cs", "MicrophoneFrameProcessor.cs",
         "MonitorOutput.cs", "NoiseGate.cs", "PeakMonitor.cs", "ProcessEnumerator.cs",
         "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs", "RenderReferenceModels.cs", "RingBuffer.cs",
-        "RnnoiseFrameProcessor.cs", "SpectrumAnalyzer.cs", "SpeexAecProcessor.cs", "StreamingLinearResampler.cs",
+        "SpectrumAnalyzer.cs", "SpeexAecProcessor.cs", "StreamingLinearResampler.cs",
         "SystemRenderReferenceManager.cs", "TimestampedWasapiCapture.cs", "VirtualMicWriter.cs",
         "WaveformAnalyzer.cs", "WebRtcAecProcessor.cs"
     };
 
+    private static readonly HashSet<string> ReferenceRecoverySources = new(StringComparer.Ordinal)
+    {
+        "AecDiagnostics.cs", "AudioMixEngine.cs", "MicrophoneFrameProcessor.cs",
+        "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs", "RenderReferenceModels.cs",
+        "SpeexAecProcessor.cs", "SystemRenderReferenceManager.cs",
+        "TimestampedWasapiCapture.cs"
+    };
+
     [Fact]
-    public void AudioSourcesMatchPublicBaselineManifest()
+    public void UnchangedAudioSourcesStillMatchFinal154Baseline()
     {
         string root = FindRepositoryRoot();
         string manifestPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "audio-source-baseline-hashes.json");
@@ -36,7 +44,7 @@ public sealed class FormalReleaseBaselineTests
         Assert.NotNull(manifest);
         Assert.Equal("1.2.54", manifest!.Baseline);
 
-        foreach (string fileName in AudioSourcePaths)
+        foreach (string fileName in AudioSourcePaths.Where(name => !ReferenceRecoverySources.Contains(name)))
         {
             Assert.True(manifest.Files.TryGetValue(fileName, out string? expectedHash), $"Manifest lacks Audio/{fileName}");
             string sourcePath = Path.Combine(root, "src", "VoicePipe", "Audio", fileName);
@@ -49,7 +57,7 @@ public sealed class FormalReleaseBaselineTests
     }
 
     [Fact]
-    public void WithdrawnAudioExperimentsAreAbsentFromMainSourcesAndVersionIs155()
+    public void WithdrawnAudioExperimentsAreAbsentFromMainSourcesAndVersionIs156()
     {
         string root = FindRepositoryRoot();
         string sourceRoot = Path.Combine(root, "src", "VoicePipe");
@@ -63,9 +71,9 @@ public sealed class FormalReleaseBaselineTests
         Assert.DoesNotContain("BackgroundWorkPolicy", source, StringComparison.Ordinal);
 
         string project = File.ReadAllText(Path.Combine(sourceRoot, "VoicePipe.csproj"));
-        Assert.Contains("<Version>1.2.55</Version>", project, StringComparison.Ordinal);
-        Assert.Contains("<AssemblyVersion>1.2.55.0</AssemblyVersion>", project, StringComparison.Ordinal);
-        Assert.Contains("<FileVersion>1.2.55.0</FileVersion>", project, StringComparison.Ordinal);
+        Assert.Contains("<Version>1.2.56</Version>", project, StringComparison.Ordinal);
+        Assert.Contains("<AssemblyVersion>1.2.56.0</AssemblyVersion>", project, StringComparison.Ordinal);
+        Assert.Contains("<FileVersion>1.2.56.0</FileVersion>", project, StringComparison.Ordinal);
     }
 
     private static string FindRepositoryRoot()

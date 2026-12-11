@@ -7,6 +7,7 @@ internal interface IAecReferenceProvider
     int ChannelCount { get; }
     int Generation => 0;
     int MaxFramesPerRead => 1;
+    AecReferenceReadDiagnostics LastReadDiagnostics => default;
     bool TryGetLastPacketTiming(out AudioPacketTiming timing)
     {
         timing = default;

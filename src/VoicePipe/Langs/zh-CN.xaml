@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">显示 VoicePipe</sys:String>
     <sys:String x:Key="StrTrayExit">退出</sys:String>
     <sys:String x:Key="StrNoiseGate">降噪</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">基于 RNNoise 神经网络的实时人声降噪,仅作用于麦克风路径,不影响 App 音频。强度滑块控制干湿混合(0=纯原声,1=最彻底去噪)。降噪在录音线程内联处理,延迟基本不变。</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">基于 DeepFilterNet3 神经网络的实时人声降噪，仅作用于麦克风路径，不影响 App 音频。强度滑块控制干湿混合（0=纯原声，1=最彻底去噪）。</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">启用降噪（仅麦克风）</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">阈值</sys:String>
     <sys:String x:Key="StrDenoiseStrength">强度</sys:String>

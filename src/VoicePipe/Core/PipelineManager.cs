@@ -67,6 +67,12 @@ public class PipelineManager : IDisposable
         set => _mixer.NoiseGateEnabled = value;
     }
 
+    public bool DenoiseInitializing => _mixer.DenoiseInitializing;
+
+    public bool DenoiseAvailable => _mixer.DenoiseAvailable;
+
+    public string ActiveDenoiserName => _mixer.ActiveDenoiserName;
+
     public float NoiseGateThreshold
     {
         get => _mixer.NoiseGateThreshold;
@@ -374,7 +380,9 @@ public class PipelineManager : IDisposable
                 if (!reuseWriter) { _writer?.Stop(); _writer = null; }
                 if (!reuseMic)
                 {
-                    // ★ 同 StartAsync：fire-and-forget 旧 MicCapturer Dispose（驱动可能卡数秒）
+                    // ★ 同 StartAsync：先撤销旧麦回调租约，再后台释放旧 MicCapturer，
+                    //   防止旧麦回调与 ResetMicProcessing / 新麦并发写入同一条 AEC/RNNoise 管线。
+                    RevokeMicCallbackOwnership();
                     var oldMic = _micCapture;
                     _micCapture = null;
                     if (oldMic != null)
@@ -396,6 +404,7 @@ public class PipelineManager : IDisposable
                 if (_monitor != null) await Task.Run(() => _monitor.Stop());
                 var writer = new VirtualMicWriter();
                 await Task.Run(() => writer.Initialize(_mixer));
+                writer.PlaybackStopped += OnWriterPlaybackStopped;
                 _writer = writer;
             }
             _mixer.VbCableActive = true;

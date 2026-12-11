@@ -1,0 +1,12 @@
+DeepFilterNet3 Native Runtime Notice
+====================================
+
+VoicePipe bundles `deepfilter.dll` and `DeepFilterNet3_onnx.tar.gz` derived from:
+
+- DeepFilterNet (https://github.com/Rikorose/DeepFilterNet)
+  Copyright (c) Hendrik Schröter and contributors
+  Dual-licensed under the MIT License and Apache License, Version 2.0.
+
+- deepfilternet-slim (https://github.com/kiwi-data/deepfilternet-slim)
+  Copyright (c) 2026 kiwi-data
+  Licensed under the MIT License.

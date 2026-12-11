@@ -289,8 +289,10 @@ public partial class MainViewModel : ObservableObject
             _spectrumBufferIndex ^= 1;
         }
 
-        // ★ B4：降噪器若因处理异常自动降级关闭，把 UI 开关同步回 false，避免显示不一致
-        if (NoiseGateEnabled && !_pipeline.NoiseGateEnabled)
+        // ★ B4：降噪器若因处理异常自动降级为不可用，把 UI 开关同步回 false，避免界面显示已开启却无降噪
+        //   （后台预热初始化期间不触发阻塞检查，保证主窗口冷启动零卡顿）
+        if (NoiseGateEnabled && !_pipeline.DenoiseInitializing &&
+            (!_pipeline.NoiseGateEnabled || !_pipeline.DenoiseAvailable))
             NoiseGateEnabled = false;
     }
 
@@ -362,7 +364,9 @@ public partial class MainViewModel : ObservableObject
         if (SelectedMic == null)
             SelectedMic = MicDevices.FirstOrDefault(m => m.Id == _settings.LastMicDeviceId) ?? MicDevices.FirstOrDefault();
 
-        // 监听输出设备列表：首项固定为"系统默认"（Id=""），其后为各播放设备（差异更新）
+        // 监听输出设备列表：首项固定为"系统默认"（Id=""），其后为各播放设备（差异更新）。
+        // 若用户已保存的监听设备或 AEC 参考设备暂时离线（开机未就绪或 USB 短暂掉线），保留离线占位项，
+        // 防止管线目标被静默重置为默认设备，并在设备重新上线时自动恢复真实名称；用户也可随时手动改选"系统默认"。
         if (MonitorDevices.Count == 0 || MonitorDevices[0].Id != "")
         {
             MonitorDevices.Insert(0, new MonitorDeviceItem
@@ -371,19 +375,51 @@ public partial class MainViewModel : ObservableObject
                 Name = Application.Current.TryFindResource("StrMonitorDefaultDevice") as string ?? "System default"
             });
         }
-        var renderToRemove = MonitorDevices.Where(d => d.Id != "" && !renderList.Any(l => l.Id == d.Id)).ToList();
+        const string offlineSuffix = " (未连接)";
+        string savedMonitorId = _settings.MonitorDeviceId ?? "";
+        string savedAecRefId = _settings.AecReferenceDeviceId ?? "";
+        var renderToRemove = MonitorDevices
+            .Where(d => d.Id != "" && !renderList.Any(l => l.Id == d.Id)
+                        && d.Id != savedMonitorId && d.Id != savedAecRefId)
+            .ToList();
         foreach (var r in renderToRemove) MonitorDevices.Remove(r);
+
+        foreach (var d in MonitorDevices)
+        {
+            if (d.Id == "") continue;
+            var online = renderList.FirstOrDefault(l => l.Id == d.Id);
+            if (online != null)
+            {
+                if (d.Name != online.Name) d.Name = online.Name;
+            }
+            else if (!d.Name.EndsWith(offlineSuffix, StringComparison.Ordinal))
+            {
+                d.Name += offlineSuffix;
+            }
+        }
         foreach (var l in renderList)
         {
             if (!MonitorDevices.Any(d => d.Id == l.Id))
                 MonitorDevices.Add(new MonitorDeviceItem { Id = l.Id, Name = l.Name });
         }
-        if (SelectedMonitorDevice == null)
-            SelectedMonitorDevice = MonitorDevices.FirstOrDefault(d => d.Id == _settings.MonitorDeviceId)
-                                    ?? MonitorDevices.FirstOrDefault();
-        if (SelectedAecReferenceDevice == null)
-            SelectedAecReferenceDevice = MonitorDevices.FirstOrDefault(d => d.Id == _settings.AecReferenceDeviceId)
-                                         ?? MonitorDevices.FirstOrDefault();
+        foreach (string pinnedId in new[] { savedMonitorId, savedAecRefId })
+        {
+            if (!string.IsNullOrEmpty(pinnedId) && !MonitorDevices.Any(d => d.Id == pinnedId))
+                MonitorDevices.Add(new MonitorDeviceItem { Id = pinnedId, Name = "已保存设备" + offlineSuffix });
+        }
+
+        bool prevLoading = _settingsLoading;
+        _settingsLoading = true;
+        try
+        {
+            if (SelectedMonitorDevice == null)
+                SelectedMonitorDevice = MonitorDevices.FirstOrDefault(d => d.Id == savedMonitorId)
+                                        ?? MonitorDevices.FirstOrDefault();
+            if (SelectedAecReferenceDevice == null)
+                SelectedAecReferenceDevice = MonitorDevices.FirstOrDefault(d => d.Id == savedAecRefId)
+                                             ?? MonitorDevices.FirstOrDefault();
+        }
+        finally { _settingsLoading = prevLoading; }
 
         // These are actual pipeline health signals, separate from the user's enabled intent.
         EchoCancellationStatus = _pipeline.EchoCancellationStatus;
@@ -757,9 +793,9 @@ public partial class MainViewModel : ObservableObject
     {
         if (value == null) return;
         _pipeline.AecReferenceDeviceId = value.Id;
+        if (_settingsLoading) return;
         _settings.AecReferenceDeviceId = value.Id;
-        if (!_settingsLoading)
-            Serilog.Log.Information("AEC reference render device: {Name}", string.IsNullOrEmpty(value.Id) ? "system default" : value.Name);
+        Serilog.Log.Information("AEC reference render device: {Name}", string.IsNullOrEmpty(value.Id) ? "system default" : value.Name);
         PersistSettings();
     }
 
@@ -810,9 +846,9 @@ public partial class MainViewModel : ObservableObject
     {
         if (value == null) return;
         _pipeline.MonitorDeviceId = value.Id; // 空=系统默认；运行中改会即时切设备
+        if (_settingsLoading) return;
         _settings.MonitorDeviceId = value.Id;
-        if (!_settingsLoading)
-            Serilog.Log.Information("监听输出设备: {Name}", string.IsNullOrEmpty(value.Id) ? "系统默认" : value.Name);
+        Serilog.Log.Information("监听输出设备: {Name}", string.IsNullOrEmpty(value.Id) ? "系统默认" : value.Name);
         PersistSettings();
     }
 
@@ -1128,45 +1164,11 @@ public partial class MainViewModel : ObservableObject
                 value.Name, value.Id, IsRunning, _isMicPassthroughActive);
         if (IsRunning && value != null && SelectedProcess != null)
             _ = StartPipelineCommand.ExecuteAsync(null);
-        // ★ 直通状态下换麦克风：重新走一次 Start -> StopAppOnly 路径，让新麦克风生效
-        else if (!IsRunning && _isMicPassthroughActive && value != null && SelectedProcess != null)
+        // ★ 直通状态下换麦克风：直接走 StartMicPassthroughAsync（不临时开启 App 混音，不闪动 IsRunning，
+        //   快速连切多次时合并为最后一次目标，绝不会误退出直通状态）。
+        else if (!IsRunning && _isMicPassthroughActive && value != null)
         {
-            // ★ 防重入：如果上一个 Start->Stop 还在进行中（_passthroughSwitching=true），跳过本次。
-            //   用户快速连切两次麦时，第一次 Start 还在 await _gate，第二次又触发 Start ->
-            //   第二次 await _gate 永久等待 -> UI 卡死。跳过后用户选的麦已经是最终的，
-            //   第一个 Start->Stop 完成后如果 mic 不对，用户可以再切一次（或者我们下面补一次）。
-            if (_passthroughSwitching)
-            {
-                Serilog.Log.Information("OnSelectedMicChanged: 直通切换正在进行中，跳过本次（防重入）Mic={Mic}", value.Name);
-                // ★ 记住用户想切的目标，上一个完成后补切一次
-                _pendingPassthroughMicId = value.Id;
-            }
-            else
-            {
-                _passthroughSwitching = true;
-                _ = StartPipelineCommand.ExecuteAsync(null).ContinueWith(_ =>
-                {
-                    _passthroughSwitching = false;
-                    // ★ 上一个完成后，如果用户期间又切了麦，补一次
-                    var pending = _pendingPassthroughMicId;
-                    _pendingPassthroughMicId = null;
-                    if (pending != null && SelectedMic?.Id != pending)
-                    {
-                        Application.Current.Dispatcher.InvokeAsync(() =>
-                        {
-                            // 重新触发 OnSelectedMicChanged（SelectedMic 已被用户改了，这里重新赋值触发）
-                            var cur = SelectedMic;
-                            SelectedMic = null;
-                            SelectedMic = cur;
-                        });
-                    }
-                    else if (IsRunning && MicPassthrough)
-                    {
-                        Application.Current.Dispatcher.InvokeAsync(() =>
-                            _ = StopPipelineCommand.ExecuteAsync(null));
-                    }
-                });
-            }
+            _ = SwitchPassthroughMicAsync(value.Id);
         }
         // ★ standalone 监听场景（已停止混音但监听开着，IsRunning=false）：
         //   换麦克风时 IsRunning 分支不会触发，需要主动让监听切到新麦克风，否则还在听旧麦克风。
@@ -1175,6 +1177,34 @@ public partial class MainViewModel : ObservableObject
         //   持着 _sync 做 WasapiOut 初始化，UI 线程等 _sync 就会立即卡死（这是切麦立即卡死的真正根因）。
         else if (!IsRunning && !_isMicPassthroughActive && MonitorEnabled && value != null)
             _ = _pipeline.EnsureMonitorRunningAsync(value.Id);
+    }
+
+    /// <summary>直通模式下串行切换麦克风（合并快速连续切换为最新目标，保持直通态不混入 App 音频）。</summary>
+    private async Task SwitchPassthroughMicAsync(string micId)
+    {
+        _pendingPassthroughMicId = micId;
+        if (_passthroughSwitching) return;
+        _passthroughSwitching = true;
+        try
+        {
+            while (_pendingPassthroughMicId != null && !IsRunning && _isMicPassthroughActive)
+            {
+                string nextMicId = _pendingPassthroughMicId;
+                _pendingPassthroughMicId = null;
+                PeakMonitor.SetRunningMic(nextMicId);
+                await _pipeline.StartMicPassthroughAsync(nextMicId);
+                _settings.LastMicDeviceId = nextMicId;
+                PersistSettings();
+            }
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "SwitchPassthroughMicAsync: 直通切麦失败 Mic={Mic}", micId);
+        }
+        finally
+        {
+            _passthroughSwitching = false;
+        }
     }
 
     /// <summary>麦克风下拉菜单打开：临时监听全部麦克风，便于用音量条辨认设备。</summary>

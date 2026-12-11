@@ -28,8 +28,9 @@ public class RenderReferenceTimelineRegressionTests
         float[] input = Enumerable.Range(0, 1440).Select(i => (float)i).ToArray();
         channel.Write(input, input.Length, 5000, 50_000_000, true);
         var output = new float[480];
-        Assert.Equal(RenderReferenceReadStatus.Discontinuity, channel.ReadFrameDetailed(output, 0, 480, 0, 1).Status);
-        Assert.True(channel.ReadFrame(output, 0, 480, 0, 1));
+        var discontinuous = channel.ReadFrameDetailed(output, 0, 480, 0, 1);
+        Assert.Equal(RenderReferenceReadStatus.Discontinuity, discontinuous.Status);
+        Assert.True(discontinuous.IsReady);
         Assert.Equal(480f, output[0]);
         Assert.Equal(959f, output[^1]);
         Assert.True(channel.TryGetLastReadFrameTiming(out var timing));
@@ -45,8 +46,9 @@ public class RenderReferenceTimelineRegressionTests
         channel.Write(Enumerable.Repeat(.1f, 200).ToArray(), 200, 1000, 50_000_000, true);
         channel.Write(Enumerable.Repeat(.9f, 480).ToArray(), 480, 1296, 50_061_667, true);
         var output = new float[480];
-        Assert.Equal(RenderReferenceReadStatus.Discontinuity, channel.ReadFrameDetailed(output, 0, 480, 0, 1).Status);
-        Assert.True(channel.ReadFrame(output, 0, 480, 0, 1));
+        var discontinuous = channel.ReadFrameDetailed(output, 0, 480, 0, 1);
+        Assert.Equal(RenderReferenceReadStatus.Discontinuity, discontinuous.Status);
+        Assert.True(discontinuous.IsReady);
         Assert.All(output, x => Assert.Equal(.9f, x));
     }
 
@@ -58,8 +60,9 @@ public class RenderReferenceTimelineRegressionTests
         channel.Write(Enumerable.Repeat(.9f, 480).ToArray(), 480, 2000, 50_100_000, true);
         var output = new float[480];
 
-        Assert.Equal(RenderReferenceReadStatus.Discontinuity, channel.ReadFrameDetailed(output, 0, 480, 0, 1).Status);
-        Assert.True(channel.ReadFrame(output, 0, 480, 0, 1));
+        var discontinuous = channel.ReadFrameDetailed(output, 0, 480, 0, 1);
+        Assert.Equal(RenderReferenceReadStatus.Discontinuity, discontinuous.Status);
+        Assert.True(discontinuous.IsReady);
         Assert.All(output, sample => Assert.Equal(.9f, sample));
     }
 

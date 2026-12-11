@@ -7,7 +7,7 @@ internal sealed class RenderReferenceChannel
     internal const int TargetBufferedSamples = 0;
     internal const int ReadyThresholdSamples = MicrophoneFrameProcessor.FrameSize;
     internal const int DriftHysteresisSamples = 0;
-    private const ulong QpcGapTolerance100Ns = 10_000; // one millisecond beyond expected packet end
+    private const int ReliablePacketsToRecoverTiming = 3;
 
     private readonly object _sync = new();
     private readonly int _capacityFrames;
@@ -27,9 +27,10 @@ internal sealed class RenderReferenceChannel
     private ulong _nextReadDevicePosition;
     private ulong _nextReadQpcPosition100Ns;
     private ulong _qpcRemainder;
-    private ulong _lastPacketEndPosition;
-    private ulong _lastPacketEndQpc;
-    private bool _hasLastPacket;
+    private RenderPacketContinuity _packetContinuity;
+    private RenderReferenceEvents _pendingEvents;
+    private bool _recoveringTiming;
+    private int _consecutiveReliablePackets;
     private long _hardUnderrunFrames;
     private long _underrunEpisodes;
     private long _currentConsecutiveUnavailableFrames;
@@ -72,7 +73,7 @@ internal sealed class RenderReferenceChannel
     internal void Write(float[] samples, int count, ulong devicePosition, ulong qpcPosition100Ns, bool timestampReliable, bool hasDiscontinuity = false) =>
         WriteInterleaved(samples, count, 1, devicePosition, qpcPosition100Ns, timestampReliable, hasDiscontinuity);
 
-    internal void WriteInterleaved(float[] samples, int sampleCount, int inputChannels, ulong devicePosition = 0, ulong qpcPosition100Ns = 0, bool timestampReliable = false, bool hasDiscontinuity = false)
+    internal void WriteInterleaved(float[] samples, int sampleCount, int inputChannels, ulong devicePosition = 0, ulong qpcPosition100Ns = 0, bool timestampReliable = false, bool hasDiscontinuity = false, RenderReferenceEvents? sourceEvents = null)
     {
         if (inputChannels is < 1 or > 2) throw new ArgumentOutOfRangeException(nameof(inputChannels));
         if (sampleCount < 0 || sampleCount > samples.Length || sampleCount % inputChannels != 0)
@@ -83,46 +84,71 @@ internal sealed class RenderReferenceChannel
         {
             long now = Environment.TickCount64;
             Interlocked.Exchange(ref _lastWriteTick, now);
-            bool gap = IsTrueTimestampGapLocked(devicePosition, qpcPosition100Ns, timestampReliable);
-            if (hasDiscontinuity || gap) MarkDiscontinuityLocked(now, clearQueue: true);
-            else Interlocked.CompareExchange(ref _firstWriteTick, now, 0);
-
-            if (!timestampReliable)
+            // Resampled packets supply native-rate events: the synthetic output counter
+            // must neither hide source gaps nor turn a counter reset into a second gap.
+            var events = sourceEvents ?? _packetContinuity.Observe(frames, AudioFormat.SampleRate,
+                devicePosition, qpcPosition100Ns, timestampReliable, hasDiscontinuity);
+            timestampReliable &= qpcPosition100Ns != 0;
+            bool realGap = events.NativeDiscontinuities > 0 || events.PositionGaps > 0;
+            long droppedFrames = 0;
+            if (realGap)
             {
-                _hasReliablePacketTiming = false;
-                _hasLastPacket = false;
-                _hasReliableReadTiming = false;
-            }
-            else
-            {
-                if (_hasLastPacket && qpcPosition100Ns > _lastPacketEndQpc)
-                {
-                    long gapMs = (long)((qpcPosition100Ns - _lastPacketEndQpc) / 10_000);
-                    _maxPacketGapMs = Math.Max(_maxPacketGapMs, gapMs);
-                    _intervalMaxPacketGapMs = Math.Max(_intervalMaxPacketGapMs, gapMs);
-                }
-                _lastPacketTiming = new(devicePosition, qpcPosition100Ns, frames);
-                _hasReliablePacketTiming = true;
-                _lastPacketEndPosition = devicePosition + (ulong)frames;
-                _lastPacketEndQpc = qpcPosition100Ns + Duration100Ns(frames);
-                _hasLastPacket = true;
-            }
-
-            // Keep the newest capacity window in one batch and establish a discontinuity for dropped history.
-            int sourceStart = Math.Max(0, frames - _capacityFrames);
-            if (sourceStart > 0)
-            {
-                RecordOverrunLocked(sourceStart + _availableFrames);
+                droppedFrames = _availableFrames;
                 MarkDiscontinuityLocked(now, clearQueue: true);
             }
+            else Interlocked.CompareExchange(ref _firstWriteTick, now, 0);
+
+            long gapMs = Math.Max(0, events.QpcDelta100Ns / 10_000);
+            _maxPacketGapMs = Math.Max(_maxPacketGapMs, gapMs);
+            _intervalMaxPacketGapMs = Math.Max(_intervalMaxPacketGapMs, gapMs);
+            if (!timestampReliable || events.TimestampAnomalies > 0 || events.UnreliableTimestamps > 0)
+            {
+                _recoveringTiming = true;
+                _consecutiveReliablePackets = 0;
+                _hasReliableReadTiming = false;
+                _lastReadFrameTimingReliable = false;
+            }
+            else if (_recoveringTiming)
+            {
+                // An unstable sequence cannot bootstrap recovery by repeatedly starting
+                // new audio epochs. The next three consecutive good packets can.
+                _consecutiveReliablePackets = realGap ? 0 : _consecutiveReliablePackets + 1;
+                if (_consecutiveReliablePackets >= ReliablePacketsToRecoverTiming)
+                    _recoveringTiming = false;
+            }
+            _lastPacketTiming = new(devicePosition, qpcPosition100Ns, frames);
+            _hasReliablePacketTiming = timestampReliable && !_recoveringTiming;
+
+            // Keep the newest capacity window, counting both discarded queued history
+            // and the prefix of an oversized packet exactly once.
+            int sourceStart = Math.Max(0, frames - _capacityFrames);
             int incoming = frames - sourceStart;
-            int discardQueued = Math.Max(0, _availableFrames + incoming - _capacityFrames);
-            if (discardQueued > 0)
+            int discardQueued = Math.Max(0, _availableFrames - (_capacityFrames - incoming));
+            long overflowFrames = (long)sourceStart + discardQueued;
+            if (overflowFrames > 0)
             {
                 DropOldestLocked(discardQueued);
-                RecordOverrunLocked(discardQueued);
-                // Retained recent tail is internally contiguous, but it is a new reference epoch.
-                MarkDiscontinuityLocked(now, clearQueue: false);
+                RecordOverrunLocked(overflowFrames);
+                droppedFrames += overflowFrames;
+                if (!realGap) MarkDiscontinuityLocked(now, clearQueue: false);
+                events = events with
+                {
+                    Overflows = RenderPacketContinuity.AddCount(events.Overflows, 1),
+                    LastIssue = events.LastIssue | RenderReferenceIssue.BufferOverflow
+                };
+            }
+            events = events with { DroppedFrames = RenderPacketContinuity.AddCount(events.DroppedFrames, droppedFrames) };
+            _pendingEvents = RenderPacketContinuity.Accumulate(_pendingEvents, events);
+
+            // Only an empty queue can acquire a new timing anchor. Later writes cannot
+            // retimestamp old samples, even after packet timing has recovered.
+            if (_availableFrames == 0)
+            {
+                _hasReliableReadTiming = _hasReliablePacketTiming;
+                _nextReadDevicePosition = RenderPacketContinuity.AddSaturating(devicePosition, (ulong)sourceStart);
+                ulong skippedUnits = (ulong)sourceStart * 10_000_000;
+                _nextReadQpcPosition100Ns = RenderPacketContinuity.AddSaturating(qpcPosition100Ns, skippedUnits / AudioFormat.SampleRate);
+                _qpcRemainder = skippedUnits % AudioFormat.SampleRate;
             }
 
             for (int frame = sourceStart; frame < frames; frame++)
@@ -132,29 +158,8 @@ internal sealed class RenderReferenceChannel
                 _writeFrame = (_writeFrame + 1) % _capacityFrames;
                 _availableFrames++;
             }
-
-            if (timestampReliable)
-            {
-                ulong endPosition = devicePosition + (ulong)frames;
-                ulong endQpc = qpcPosition100Ns + Duration100Ns(frames);
-                ulong queuedDuration = Duration100Ns(_availableFrames);
-                _nextReadDevicePosition = endPosition >= (ulong)_availableFrames ? endPosition - (ulong)_availableFrames : 0;
-                _nextReadQpcPosition100Ns = endQpc >= queuedDuration ? endQpc - queuedDuration : 0;
-                _qpcRemainder = 0;
-                _hasReliableReadTiming = true;
-            }
         }
     }
-
-    private bool IsTrueTimestampGapLocked(ulong position, ulong qpc, bool reliable)
-    {
-        if (!reliable || !_hasLastPacket) return false;
-        if (position < _lastPacketEndPosition || position > _lastPacketEndPosition + 1) return true;
-        return qpc > _lastPacketEndQpc + QpcGapTolerance100Ns ||
-            qpc + QpcGapTolerance100Ns < _lastPacketEndQpc;
-    }
-
-    private static ulong Duration100Ns(int frames) => (ulong)((long)frames * 10_000_000 / AudioFormat.SampleRate);
 
     private void MarkDiscontinuityLocked(long now, bool clearQueue)
     {
@@ -173,7 +178,8 @@ internal sealed class RenderReferenceChannel
         AdvanceReadTimingLocked(frames);
     }
 
-    private void RecordOverrunLocked(int frames) { OverrunSamples += frames; _intervalOverrunSamples += frames; }
+    private void RecordOverrunLocked(long frames) { OverrunSamples += frames; _intervalOverrunSamples += frames; }
+    private RenderReferenceEvents TakeEventsLocked() { var events = _pendingEvents; _pendingEvents = default; return events; }
     internal bool TryGetLastPacketTiming(out AudioPacketTiming timing) { lock (_sync) { timing = _lastPacketTiming; return _hasReliablePacketTiming; } }
     internal bool ConsumeLastWriteDiscontinuity() { lock (_sync) return _pendingReadDiscontinuity; }
     internal bool TryGetLastReadFrameTiming(out AudioPacketTiming timing) { lock (_sync) { timing = _lastReadFrameTiming; return _lastReadFrameTimingReliable; } }
@@ -184,13 +190,14 @@ internal sealed class RenderReferenceChannel
         lock (_sync)
         {
             Array.Clear(destination, destinationOffset, frameSize * ChannelCount);
-            if (!TryBeginReadLocked(frameSize, out var status)) return new(status, 0, _availableFrames);
+            var events = TakeEventsLocked();
+            if (!TryBeginReadLocked(frameSize, out var status)) return new(status, 0, _availableFrames, events);
             if (_hasReliableReadTiming) { _lastReadFrameTiming = new(_nextReadDevicePosition, _nextReadQpcPosition100Ns, frameSize); _lastReadFrameTimingReliable = true; }
             for (int i = 0; i < frameSize; i++) { Array.Copy(_buffer, _readFrame * ChannelCount, destination, destinationOffset + i * ChannelCount, ChannelCount); _readFrame = (_readFrame + 1) % _capacityFrames; }
             _availableFrames -= frameSize;
             AdvanceReadTimingLocked(frameSize);
             _currentConsecutiveUnavailableFrames = 0;
-            return new(RenderReferenceReadStatus.Ready, frameSize, _availableFrames);
+            return new(status, frameSize, _availableFrames, events);
         }
     }
 
@@ -199,20 +206,26 @@ internal sealed class RenderReferenceChannel
         lock (_sync)
         {
             for (int i = 0; i < frameSize; i++) destination[destinationOffset + i * channelCount + channelIndex] = 0;
-            if (!TryBeginReadLocked(frameSize, out var status)) return new(status, 0, _availableFrames);
+            var events = TakeEventsLocked();
+            if (!TryBeginReadLocked(frameSize, out var status)) return new(status, 0, _availableFrames, events);
             if (_hasReliableReadTiming) { _lastReadFrameTiming = new(_nextReadDevicePosition, _nextReadQpcPosition100Ns, frameSize); _lastReadFrameTimingReliable = true; }
             for (int i = 0; i < frameSize; i++) { destination[destinationOffset + i * channelCount + channelIndex] = _buffer[_readFrame * ChannelCount + Math.Min(channelIndex, ChannelCount - 1)]; _readFrame = (_readFrame + 1) % _capacityFrames; }
             _availableFrames -= frameSize;
             AdvanceReadTimingLocked(frameSize);
             _currentConsecutiveUnavailableFrames = 0;
-            return new(RenderReferenceReadStatus.Ready, frameSize, _availableFrames);
+            return new(status, frameSize, _availableFrames, events);
         }
     }
 
     private bool TryBeginReadLocked(int frameSize, out RenderReferenceReadStatus status)
     {
         _lastReadFrameTimingReliable = false;
-        if (_pendingReadDiscontinuity) { _pendingReadDiscontinuity = false; status = RenderReferenceReadStatus.Discontinuity; return false; }
+        if (_pendingReadDiscontinuity)
+        {
+            _pendingReadDiscontinuity = false;
+            status = RenderReferenceReadStatus.Discontinuity;
+            return _availableFrames >= frameSize;
+        }
         if (_availableFrames >= frameSize) { _hasStarted = true; status = RenderReferenceReadStatus.Ready; return true; }
         status = _hasStarted ? RenderReferenceReadStatus.Rebuffering : RenderReferenceReadStatus.StartupBuffering;
         _hasStarted = true;
@@ -229,9 +242,9 @@ internal sealed class RenderReferenceChannel
     private void AdvanceReadTimingLocked(int frames)
     {
         if (!_hasReliableReadTiming || frames <= 0) return;
-        _nextReadDevicePosition += (ulong)frames;
+        _nextReadDevicePosition = RenderPacketContinuity.AddSaturating(_nextReadDevicePosition, (ulong)frames);
         ulong units = (ulong)frames * 10_000_000 + _qpcRemainder;
-        _nextReadQpcPosition100Ns += units / AudioFormat.SampleRate;
+        _nextReadQpcPosition100Ns = RenderPacketContinuity.AddSaturating(_nextReadQpcPosition100Ns, units / AudioFormat.SampleRate);
         _qpcRemainder = units % AudioFormat.SampleRate;
     }
 

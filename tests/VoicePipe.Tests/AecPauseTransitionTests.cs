@@ -31,7 +31,7 @@ public class AecPauseTransitionTests
     public void PauseAndResume_OfflineTransitionMeasurement(bool sendSilentPackets, bool denoise)
     {
         using var aec = new WebRtcAecProcessor();
-        using var processor = new MicrophoneFrameProcessor(new RnnoiseFrameProcessor(), aec)
+        using var processor = new MicrophoneFrameProcessor(new DeepFilterNetFrameProcessor(), aec)
         { DenoiseEnabled = denoise, EchoCancellationEnabled = true };
         var provider = new PauseReference();
         processor.ReferenceProvider = provider;
@@ -84,7 +84,7 @@ public class AecPauseTransitionTests
     public void MissingReferenceAfterPause_DoesNotMuteNewNearEndSpeech()
     {
         using var aec = new WebRtcAecProcessor();
-        using var processor = new MicrophoneFrameProcessor(new RnnoiseFrameProcessor(), aec)
+        using var processor = new MicrophoneFrameProcessor(new DeepFilterNetFrameProcessor(), aec)
         { EchoCancellationEnabled = true };
         var provider = new PauseReference();
         processor.ReferenceProvider = provider;

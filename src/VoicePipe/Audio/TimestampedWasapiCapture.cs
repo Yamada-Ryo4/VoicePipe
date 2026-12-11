@@ -13,9 +13,14 @@ internal sealed class TimestampedWasapiCapture : IDisposable
 {
     private const long ReferenceTimesPerMillisecond = 10_000;
     private const uint WaitTimeoutMilliseconds = 100;
+    private const uint LoopbackWaitTimeoutMilliseconds = 40;
+    private readonly MMDevice _device;
     private readonly AudioClient _audioClient;
     private readonly bool _loopback;
     private AudioCaptureClient? _captureClient;
+    private AudioClient? _keepaliveClient;
+    private AudioRenderClient? _keepaliveRenderClient;
+    private int _keepaliveBufferFrames;
     private readonly object _sync = new();
     private Thread? _captureThread;
     private CancellationTokenSource? _cts;
@@ -30,6 +35,7 @@ internal sealed class TimestampedWasapiCapture : IDisposable
 
     internal TimestampedWasapiCapture(MMDevice device, bool loopback = false)
     {
+        _device = device;
         _audioClient = device.AudioClient;
         _loopback = loopback;
         WaveFormat = _audioClient.MixFormat.AsStandardWaveFormat();
@@ -80,15 +86,21 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         {
             var captureClient = _audioClient.AudioCaptureClient;
             _captureClient = captureClient;
+            if (_loopback) TryStartSilentRenderKeepalive();
             _audioClient.Start();
             _started = true;
             var ready = _dataReady ?? throw new InvalidOperationException("Capture event missing");
+            int waitMs = _loopback && _keepaliveClient != null
+                ? (int)LoopbackWaitTimeoutMilliseconds
+                : (int)WaitTimeoutMilliseconds;
             while (!token.IsCancellationRequested)
             {
-                // Bounded wait lets cancellation remain responsive if a faulty driver
-                // never signals the event.
-                if (!ready.WaitOne((int)WaitTimeoutMilliseconds)) continue;
+                // Bounded wait lets cancellation remain responsive and keeps the silent
+                // render keepalive stream topped up when no app is playing audio.
+                bool signaled = ready.WaitOne(waitMs);
                 if (token.IsCancellationRequested) break;
+                if (_keepaliveClient != null) TopUpSilentRenderKeepalive();
+                if (!signaled) continue;
                 ReadPackets(captureClient, bytesPerFrame, token);
             }
         }
@@ -97,6 +109,7 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         finally
         {
             if (_started) { try { _audioClient.Stop(); } catch { } _started = false; }
+            StopSilentRenderKeepalive();
             try
             {
                 if (!token.IsCancellationRequested && !_stopRequested)
@@ -193,10 +206,77 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         lock (_sync) DisposeNativeLocked();
     }
 
+    private void TryStartSilentRenderKeepalive()
+    {
+        // Windows WASAPI endpoint loopback stops delivering packets whenever no app is
+        // actively rendering to the endpoint (e.g. paused video or silence between speech).
+        // Playing a zero-cost AUDCLNT_BUFFERFLAGS_SILENT render stream on the same endpoint
+        // keeps the hardware render graph ticking continuously without emitting sound.
+        AudioClient? client = null;
+        AudioRenderClient? renderClient = null;
+        try
+        {
+            client = _device.AudioClient;
+            var mixFormat = client.MixFormat;
+            client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.None,
+                ReferenceTimesPerMillisecond * 100, 0, mixFormat, Guid.Empty);
+            int bufferFrames = client.BufferSize;
+            renderClient = client.AudioRenderClient;
+            if (bufferFrames > 0)
+            {
+                renderClient.GetBuffer(bufferFrames);
+                renderClient.ReleaseBuffer(bufferFrames, AudioClientBufferFlags.Silent);
+            }
+            client.Start();
+            _keepaliveClient = client;
+            _keepaliveRenderClient = renderClient;
+            _keepaliveBufferFrames = bufferFrames;
+        }
+        catch (Exception ex)
+        {
+            try { renderClient?.Dispose(); } catch { }
+            try { client?.Dispose(); } catch { }
+            Serilog.Log.Debug(ex, "TimestampedWasapiCapture: silent loopback keepalive unavailable; continuing without keepalive");
+        }
+    }
+
+    private void TopUpSilentRenderKeepalive()
+    {
+        var client = _keepaliveClient;
+        var renderClient = _keepaliveRenderClient;
+        if (client == null || renderClient == null || _keepaliveBufferFrames <= 0) return;
+        try
+        {
+            int available = _keepaliveBufferFrames - client.CurrentPadding;
+            if (available > 0)
+            {
+                renderClient.GetBuffer(available);
+                renderClient.ReleaseBuffer(available, AudioClientBufferFlags.Silent);
+            }
+        }
+        catch
+        {
+            StopSilentRenderKeepalive();
+        }
+    }
+
+    private void StopSilentRenderKeepalive()
+    {
+        var client = _keepaliveClient;
+        var renderClient = _keepaliveRenderClient;
+        _keepaliveClient = null;
+        _keepaliveRenderClient = null;
+        _keepaliveBufferFrames = 0;
+        if (client != null) { try { client.Stop(); } catch { } }
+        if (renderClient != null) { try { renderClient.Dispose(); } catch { } }
+        if (client != null) { try { client.Dispose(); } catch { } }
+    }
+
     private void DisposeNativeLocked()
     {
         if (_nativeDisposed) return;
         _nativeDisposed = true;
+        StopSilentRenderKeepalive();
         _dataReady?.Dispose();
         _dataReady = null;
         _cts?.Dispose();
