@@ -34,6 +34,7 @@ public partial class MicDeviceItem : ObservableObject
     [ObservableProperty] private string _id = "";
     [ObservableProperty] private string _name = "";
     [ObservableProperty] private float _peakLevel;
+    internal string BaseName { get; set; } = "";
 
     /// <summary>峰值达到/超过 0.99（接近满刻度）即视为削波</summary>
     public bool IsClipping => PeakLevel >= 0.99f;
@@ -46,6 +47,7 @@ public partial class MonitorDeviceItem : ObservableObject
 {
     [ObservableProperty] private string _id = "";
     [ObservableProperty] private string _name = "";
+    internal string BaseName { get; set; } = "";
 }
 
 public partial class MainViewModel : ObservableObject
@@ -54,6 +56,34 @@ public partial class MainViewModel : ObservableObject
     private readonly AppSettings _settings;
     private readonly DispatcherTimer _refreshTimer;
     private readonly DispatcherTimer _waveformTimer;
+    private readonly DispatcherTimer _settingsSaveTimer;
+    private bool _settingsSavePending;
+    private bool _denoiseFailureNotified;
+
+    internal enum PipelineUiMode
+    {
+        Idle = 0,
+        StandaloneMonitor = 1,
+        MicPassthrough = 2,
+        Mixing = 3
+    }
+
+    private PipelineUiMode _pipelineMode = PipelineUiMode.Idle;
+    private int _modeRequestEpoch;
+    private bool _suppressSelectionSideEffects;
+    private bool _initialStandaloneMonitorAttempted;
+    private bool _isMicPassthroughActive => _pipelineMode == PipelineUiMode.MicPassthrough;
+
+    internal PipelineUiMode CurrentPipelineModeForTest => _pipelineMode;
+    internal int ModeRequestEpochForTest => _modeRequestEpoch;
+    internal void SetPipelineModeForTest(PipelineUiMode mode) => SetPipelineMode(mode);
+    internal void BumpModeRequestEpochForTest() => _modeRequestEpoch++;
+
+    private void SetPipelineMode(PipelineUiMode mode)
+    {
+        _pipelineMode = mode;
+        IsRunning = mode == PipelineUiMode.Mixing;
+    }
 
     [ObservableProperty] private ObservableCollection<AudioProcessItem> _processes = new();
     [ObservableProperty] private AudioProcessItem? _selectedProcess;
@@ -78,7 +108,6 @@ public partial class MainViewModel : ObservableObject
     private bool _passthroughSwitching;
     private string? _pendingPassthroughMicId;
     [ObservableProperty] private bool _isMicMuted;
-    private bool _isMicPassthroughActive; // 当前是否处于麦克风直通状态
 
     /// <summary>共享的管线管理器，供设置面板实时应用降噪等设置。</summary>
     public PipelineManager Pipeline => _pipeline;
@@ -118,8 +147,9 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _monitorEnabled;
     [ObservableProperty] private bool _monitorApp;
     [ObservableProperty] private bool _monitorMic;
-    // 监听输出设备列表 + 选中项（首项为"系统默认"，Id=""）
+    // 监听输出设备列表 + 选中项（首项为"系统默认"，Id=""）；AEC 参考设备列表单独过滤被回采排除的虚拟端点。
     [ObservableProperty] private ObservableCollection<MonitorDeviceItem> _monitorDevices = new();
+    [ObservableProperty] private ObservableCollection<MonitorDeviceItem> _aecReferenceDevices = new();
     [ObservableProperty] private MonitorDeviceItem? _selectedMonitorDevice;
     [ObservableProperty] private float _monitorGain;
     [ObservableProperty] private bool _autoStartBoot;
@@ -189,64 +219,84 @@ public partial class MainViewModel : ObservableObject
     private readonly float[][] _waveformBuffers = { new float[512], new float[512] };
     private int _waveformBufferIndex;
 
-    public MainViewModel()
+    public MainViewModel() : this(AppSettings.Current, startBackgroundServices: true) { }
+
+    internal MainViewModel(AppSettings settings, bool startBackgroundServices = true)
     {
-        _settings = AppSettings.Current;
-        _settingsLoading = true;        // ★ 加载初值期间禁止存盘，避免启动时无谓写盘
-        AppGain = _settings.AppGain;
-        MicGain = _settings.MicGain;
-        ShowSpectrum = _settings.ShowSpectrum;
-        MonitorExpanded = _settings.MonitorExpanded;     // ★ 折叠状态独立于功能开关
-        NoiseGateExpanded = _settings.NoiseGateExpanded;
-        MicPassthrough = _settings.MicPassthrough; // ★ 恢复上次的"停止后保留麦克风直通"勾选状态
-        ShowFirstRunGuide = !_settings.FirstRunDone; // 首次启动显示引导
-        EchoCancellationEnabled = _settings.EchoCancellationEnabled;
-        _settingsLoading = false;
+        _settings = settings;
+        // ★ 必须先初始化防抖定时器，再回填任何可观察属性（且全程保持 _settingsLoading=true），
+        //   彻底消除构造函数触发 OnXxxChanged → PersistSettingsDebounced 空指针崩溃及启动写盘。
+        _settingsSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _settingsSaveTimer.Tick += (_, _) => FlushPendingSettingsSave();
 
-        // 应用持久化的麦克风处理设置（默认关闭时为纯直通）
-        _pipeline.NoiseGateEnabled = _settings.NoiseGateEnabled;
-        _pipeline.NoiseGateThreshold = _settings.NoiseGateThreshold;
-        _pipeline.DenoiseStrength = _settings.DenoiseStrength;
-        _pipeline.EchoCancellationEnabled = _settings.EchoCancellationEnabled;
-        _pipeline.AecReferenceDeviceId = _settings.AecReferenceDeviceId;
-        _pipeline.AllowAggregateAecReference = _settings.AllowAggregateAecReference;
-        AllowAggregateAecReference = _settings.AllowAggregateAecReference;
-
-        // 应用持久化的本地监听设置（默认全关；监听输出链在管线启动时按主开关启动）
-        _pipeline.MonitorApp = _settings.MonitorApp;
-        _pipeline.MonitorMic = _settings.MonitorMic;
-        _pipeline.MonitorDeviceId = _settings.MonitorDeviceId;
-        _pipeline.MonitorGain = _settings.MonitorGain;
-        MonitorGain = _settings.MonitorGain;
-        _pipeline.MonitorEnabled = _settings.MonitorEnabled;
-
-        // 监听应用音频捕获彻底失败（LoopbackCapturer 重试耗尽）
-        _pipeline.CaptureFailed += (_, msg) =>
+        _settingsLoading = true;
+        try
         {
-            Application.Current.Dispatcher.BeginInvoke(async () =>
-            {
-                StatusText = $"⚠ {msg}";
-                // ★ 必须真正停止管线释放资源（Writer/Mic/Monitor），而非仅改 UI 状态
-                await _pipeline.StopAsync();
-                _isMicPassthroughActive = false;
-                IsRunning = false;
-                if (!MonitorEnabled)
-                    PeakMonitor.SetRunningMic(null);
-            });
+            AppGain = _settings.AppGain;
+            MicGain = _settings.MicGain;
+            ShowSpectrum = _settings.ShowSpectrum;
+            MonitorExpanded = _settings.MonitorExpanded;
+            NoiseGateExpanded = _settings.NoiseGateExpanded;
+            MicPassthrough = _settings.MicPassthrough;
+            ShowFirstRunGuide = !_settings.FirstRunDone;
+            NoiseGateEnabled = _settings.NoiseGateEnabled;
+            NoiseGateThreshold = _settings.NoiseGateThreshold;
+            DenoiseStrength = _settings.DenoiseStrength;
+            EchoCancellationEnabled = _settings.EchoCancellationEnabled;
+            AllowAggregateAecReference = _settings.AllowAggregateAecReference;
+            MonitorEnabled = _settings.MonitorEnabled;
+            MonitorApp = _settings.MonitorApp;
+            MonitorMic = _settings.MonitorMic;
+            MonitorGain = _settings.MonitorGain;
+        }
+        finally
+        {
+            _settingsLoading = false;
+        }
+
+        // 应用持久化的设备 ID（下拉列表项将在首轮 RefreshAllAsync 中回填）
+        _pipeline.AecReferenceDeviceId = _settings.AecReferenceDeviceId;
+        _pipeline.MonitorDeviceId = _settings.MonitorDeviceId;
+
+        // 监听捕获/虚拟麦故障（携带故障源实例与原始 Writer 代次，在闸门内按实际归属条件停机）
+        _pipeline.SessionCaptureFailed += (_, args) =>
+        {
+            var failingSource = args.FailingSource;
+            int failedWriterGen = args.WriterGeneration;
+            string msg = args.Message;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+            dispatcher.BeginInvoke(async () =>
+                await HandleSessionCaptureFailedAsync(failingSource, failedWriterGen, msg));
         };
 
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _refreshTimer.Tick += async (_, _) => await RefreshAllAsync();
-        _refreshTimer.Start();
 
         _waveformTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) }; // 20fps
         _waveformTimer.Tick += WaveformTimer_Tick;
-        _waveformTimer.Start();
 
-        PeakMonitor.Start();
+        if (startBackgroundServices)
+        {
+            _refreshTimer.Start();
+            _waveformTimer.Start();
+            PeakMonitor.Start();
+            _ = RefreshAllAsync();
+        }
+    }
 
-        // 初始加载也走异步，避免构造函数卡 UI
-        _ = RefreshAllAsync();
+    internal async Task HandleSessionCaptureFailedAsync(object failingSource, int failedWriterGen, string msg)
+    {
+        // 在 await 之前快照 epoch：若等待停机期间用户已发起新的 Start/Stop，绝不越权递增 epoch 或把新状态覆写为 Idle。
+        int epochBefore = _modeRequestEpoch;
+        if (!await _pipeline.StopIfSourceMatchesAsync(failingSource, failedWriterGen))
+            return;
+        if (_modeRequestEpoch != epochBefore)
+            return;
+        StatusText = $"⚠ {msg}";
+        SetPipelineMode(MonitorEnabled ? PipelineUiMode.StandaloneMonitor : PipelineUiMode.Idle);
+        if (!MonitorEnabled)
+            PeakMonitor.SetRunningMic(null);
     }
 
     // 仅在启动后的首次刷新尝试一次自动启动管线
@@ -289,11 +339,22 @@ public partial class MainViewModel : ObservableObject
             _spectrumBufferIndex ^= 1;
         }
 
-        // ★ B4：降噪器若因处理异常自动降级为不可用，把 UI 开关同步回 false，避免界面显示已开启却无降噪
-        //   （后台预热初始化期间不触发阻塞检查，保证主窗口冷启动零卡顿）
-        if (NoiseGateEnabled && !_pipeline.DenoiseInitializing &&
-            (!_pipeline.NoiseGateEnabled || !_pipeline.DenoiseAvailable))
-            NoiseGateEnabled = false;
+        // 分离用户意图与运行健康状态：仅当降噪引擎确实永久失败（非 Warming/Rebuilding）时给出状态提示，
+        // 绝不把用户持久化偏好 NoiseGateEnabled 误改写回 false。
+        if (NoiseGateEnabled && _pipeline.DenoiseHasFailed)
+        {
+            if (!_denoiseFailureNotified)
+            {
+                _denoiseFailureNotified = true;
+                StatusText = Application.Current?.TryFindResource("StrDenoiseFailedStatus") as string
+                             ?? "⚠ Denoise engine unavailable (bypassed safely)";
+                Serilog.Log.Warning("MainViewModel: 降噪引擎不可用（保持用户开关偏好，仅旁路原声）");
+            }
+        }
+        else if (_pipeline.DenoiseAvailable || !NoiseGateEnabled)
+        {
+            _denoiseFailureNotified = false;
+        }
     }
 
     /// <summary>
@@ -329,95 +390,135 @@ public partial class MainViewModel : ObservableObject
         _refreshing = true;
         try
         {
-        // ★ 在后台线程执行所有 COM 操作
-        var (processList, micList, cableAvail, renderList) = await Task.Run(() =>
+        // ★ 在后台线程执行所有 COM / 注册表元数据枚举
+        var (processList, micList, cableAvail, renderList, aecRenderList) = await Task.Run(() =>
         {
             var procs = ProcessEnumerator.GetActiveAudioProcesses();
             var mics = MicCapturer.GetAvailableMics();
             var cable = VirtualMicWriter.IsCableInputAvailable();
             var renders = MonitorOutput.GetAvailableRenderDevices();
-            return (procs, mics, cable, renders);
+            var aecRenders = renders
+                .Where(d => !SystemRenderReferenceManager.IsExcludedEndpoint(
+                    d.Name, EndpointMetadataReader.GetRenderEndpointMetadata(d.Id)))
+                .ToList();
+            return (procs, mics, cable, renders, aecRenders);
         });
+
+        ApplyRefreshResults(processList, micList, cableAvail, renderList, aecRenderList);
+        }
+        finally { _refreshing = false; }
+    }
+
+    internal void ApplyRefreshResults(
+        List<ProcessInfo> processList,
+        List<MicInfo> micList,
+        bool cableAvail,
+        List<RenderDeviceInfo> renderList,
+        List<RenderDeviceInfo>? aecRenderList = null)
+    {
+        aecRenderList ??= renderList
+            .Where(d => !SystemRenderReferenceManager.IsExcludedEndpointName(d.Name))
+            .ToList();
 
         // ★ 回到 UI 线程更新 ObservableCollection
         IsCableAvailable = cableAvail;
 
-        // 进程列表差异更新
-        var procToRemove = Processes.Where(p => !processList.Any(l => l.Pid == p.Pid)).ToList();
-        foreach (var r in procToRemove) Processes.Remove(r);
-        foreach (var l in processList)
-        {
-            if (!Processes.Any(p => p.Pid == l.Pid))
-                Processes.Add(new AudioProcessItem { Pid = l.Pid, Name = l.Name, IconPath = l.IconPath });
-        }
-        if (SelectedProcess == null)
-            SelectedProcess = Processes.FirstOrDefault(p => p.Name.Equals(_settings.LastAppProcessName, StringComparison.OrdinalIgnoreCase)) ?? Processes.FirstOrDefault();
+        string defaultDeviceLabel = Application.Current?.TryFindResource("StrMonitorDefaultDevice") as string ?? "System default";
+        string offlineSuffix = Application.Current?.TryFindResource("StrDeviceOfflineSuffix") as string ?? " (Offline)";
+        string savedDeviceFallback = Application.Current?.TryFindResource("StrSavedDeviceFallback") as string ?? "Saved device";
 
-        // 麦克风列表差异更新
-        var micToRemove = MicDevices.Where(m => !micList.Any(l => l.Id == m.Id)).ToList();
-        foreach (var r in micToRemove) MicDevices.Remove(r);
-        foreach (var l in micList)
-        {
-            if (!MicDevices.Any(m => m.Id == l.Id))
-                MicDevices.Add(new MicDeviceItem { Id = l.Id, Name = l.Name });
-        }
-        if (SelectedMic == null)
-            SelectedMic = MicDevices.FirstOrDefault(m => m.Id == _settings.LastMicDeviceId) ?? MicDevices.FirstOrDefault();
+        // 进程列表差异更新：若混音中的目标 App 已退出，立即停止/转直通，绝不自动切换到无关进程导致隐私泄音！
+        var currentProcess = SelectedProcess;
+        bool activeMixedProcessExited = IsRunning && currentProcess != null &&
+                                        !processList.Any(l => l.Pid == currentProcess.Pid);
 
-        // 监听输出设备列表：首项固定为"系统默认"（Id=""），其后为各播放设备（差异更新）。
-        // 若用户已保存的监听设备或 AEC 参考设备暂时离线（开机未就绪或 USB 短暂掉线），保留离线占位项，
-        // 防止管线目标被静默重置为默认设备，并在设备重新上线时自动恢复真实名称；用户也可随时手动改选"系统默认"。
-        if (MonitorDevices.Count == 0 || MonitorDevices[0].Id != "")
+        bool prevSuppress = _suppressSelectionSideEffects;
+        _suppressSelectionSideEffects = true;
+        try
         {
-            MonitorDevices.Insert(0, new MonitorDeviceItem
+            var procToRemove = Processes.Where(p => !processList.Any(l => l.Pid == p.Pid)).ToList();
+            foreach (var r in procToRemove) Processes.Remove(r);
+            foreach (var l in processList)
             {
-                Id = "",
-                Name = Application.Current.TryFindResource("StrMonitorDefaultDevice") as string ?? "System default"
-            });
+                if (!Processes.Any(p => p.Pid == l.Pid))
+                    Processes.Add(new AudioProcessItem { Pid = l.Pid, Name = l.Name, IconPath = l.IconPath });
+            }
+
+            if (activeMixedProcessExited)
+            {
+                SelectedProcess = null;
+            }
+            else if (SelectedProcess == null && !IsRunning)
+            {
+                SelectedProcess = Processes.FirstOrDefault(p => p.Name.Equals(_settings.LastAppProcessName, StringComparison.OrdinalIgnoreCase))
+                                  ?? Processes.FirstOrDefault();
+            }
+
+            // 麦克风列表差异更新：运行/直通/监听中对当前选中麦保留离线占位，避免 USB 麦瞬断被 2s 刷新劫持到摄像头麦并打断 10×2s 自动重连。
+            string? pinnedMicId = (SelectedMic != null && (IsRunning || _isMicPassthroughActive || MonitorEnabled))
+                ? SelectedMic.Id
+                : null;
+            var micToRemove = MicDevices
+                .Where(m => !micList.Any(l => l.Id == m.Id) &&
+                            !string.Equals(m.Id, pinnedMicId, StringComparison.Ordinal))
+                .ToList();
+            foreach (var r in micToRemove) MicDevices.Remove(r);
+
+            foreach (var m in MicDevices)
+            {
+                var online = micList.FirstOrDefault(l => l.Id == m.Id);
+                if (online != null)
+                {
+                    m.BaseName = online.Name;
+                    if (m.Name != online.Name) m.Name = online.Name;
+                }
+                else
+                {
+                    string baseName = string.IsNullOrEmpty(m.BaseName) ? m.Name : m.BaseName;
+                    m.BaseName = baseName;
+                    string display = baseName + offlineSuffix;
+                    if (m.Name != display) m.Name = display;
+                }
+            }
+            foreach (var l in micList)
+            {
+                if (!MicDevices.Any(m => m.Id == l.Id))
+                    MicDevices.Add(new MicDeviceItem { Id = l.Id, Name = l.Name, BaseName = l.Name });
+            }
+            if (SelectedMic == null)
+                SelectedMic = MicDevices.FirstOrDefault(m => m.Id == _settings.LastMicDeviceId) ?? MicDevices.FirstOrDefault();
         }
-        const string offlineSuffix = " (未连接)";
+        finally
+        {
+            _suppressSelectionSideEffects = prevSuppress;
+        }
+
+        if (activeMixedProcessExited)
+        {
+            Serilog.Log.Warning("RefreshAllAsync: 正在混音的目标进程 '{Name}' (PID {Pid}) 已退出，停止 App 混音而不自动切换无关进程",
+                currentProcess!.Name, currentProcess.Pid);
+            _ = StopPipelineCommand.ExecuteAsync(null);
+        }
+
+        // 监听输出设备列表 + AEC 参考设备列表（分离维护，首项固定“系统默认”且切语言即刻刷新，离线后缀基于 BaseName 永不叠加）。
         string savedMonitorId = _settings.MonitorDeviceId ?? "";
         string savedAecRefId = _settings.AecReferenceDeviceId ?? "";
-        var renderToRemove = MonitorDevices
-            .Where(d => d.Id != "" && !renderList.Any(l => l.Id == d.Id)
-                        && d.Id != savedMonitorId && d.Id != savedAecRefId)
-            .ToList();
-        foreach (var r in renderToRemove) MonitorDevices.Remove(r);
+        ReconcileRenderDeviceCollection(MonitorDevices, renderList, new[] { savedMonitorId }, defaultDeviceLabel, offlineSuffix, savedDeviceFallback);
+        ReconcileRenderDeviceCollection(AecReferenceDevices, aecRenderList, new[] { savedAecRefId }, defaultDeviceLabel, offlineSuffix, savedDeviceFallback);
 
-        foreach (var d in MonitorDevices)
-        {
-            if (d.Id == "") continue;
-            var online = renderList.FirstOrDefault(l => l.Id == d.Id);
-            if (online != null)
-            {
-                if (d.Name != online.Name) d.Name = online.Name;
-            }
-            else if (!d.Name.EndsWith(offlineSuffix, StringComparison.Ordinal))
-            {
-                d.Name += offlineSuffix;
-            }
-        }
-        foreach (var l in renderList)
-        {
-            if (!MonitorDevices.Any(d => d.Id == l.Id))
-                MonitorDevices.Add(new MonitorDeviceItem { Id = l.Id, Name = l.Name });
-        }
-        foreach (string pinnedId in new[] { savedMonitorId, savedAecRefId })
-        {
-            if (!string.IsNullOrEmpty(pinnedId) && !MonitorDevices.Any(d => d.Id == pinnedId))
-                MonitorDevices.Add(new MonitorDeviceItem { Id = pinnedId, Name = "已保存设备" + offlineSuffix });
-        }
+        if (MonitorEnabled && string.IsNullOrEmpty(savedMonitorId))
+            _pipeline.RefreshMonitorDefaultDevice();
 
         bool prevLoading = _settingsLoading;
         _settingsLoading = true;
         try
         {
-            if (SelectedMonitorDevice == null)
+            if (SelectedMonitorDevice == null || !MonitorDevices.Contains(SelectedMonitorDevice))
                 SelectedMonitorDevice = MonitorDevices.FirstOrDefault(d => d.Id == savedMonitorId)
                                         ?? MonitorDevices.FirstOrDefault();
-            if (SelectedAecReferenceDevice == null)
-                SelectedAecReferenceDevice = MonitorDevices.FirstOrDefault(d => d.Id == savedAecRefId)
-                                             ?? MonitorDevices.FirstOrDefault();
+            if (SelectedAecReferenceDevice == null || !AecReferenceDevices.Contains(SelectedAecReferenceDevice))
+                SelectedAecReferenceDevice = AecReferenceDevices.FirstOrDefault(d => d.Id == savedAecRefId)
+                                             ?? AecReferenceDevices.FirstOrDefault();
         }
         finally { _settingsLoading = prevLoading; }
 
@@ -425,30 +526,148 @@ public partial class MainViewModel : ObservableObject
         EchoCancellationStatus = _pipeline.EchoCancellationStatus;
         EchoCancellationBackend = _pipeline.EchoCancellationBackend;
 
-        TryAutoStartPipeline();
+        bool autoStarted = TryAutoStartPipeline();
+
+        // 若持久化开启了本地监听且未由 AutoStart 启动完整管线，在首轮选定麦克风后自动拉起独立监听（杜绝重启后“假开启”）。
+        if (!autoStarted && !_initialStandaloneMonitorAttempted && MonitorEnabled &&
+            !_pipeline.IsWriterActive && _pipelineMode == PipelineUiMode.Idle && SelectedMic != null)
+        {
+            _initialStandaloneMonitorAttempted = true;
+            if (!Audio.MicCapturer.IsLoopbackDeviceId(SelectedMic.Id))
+            {
+                SetPipelineMode(PipelineUiMode.StandaloneMonitor);
+                _ = _pipeline.EnsureMonitorRunningAsync(SelectedMic.Id);
+            }
         }
-        finally { _refreshing = false; }
+    }
+
+    private static void ReconcileRenderDeviceCollection(
+        ObservableCollection<MonitorDeviceItem> collection,
+        List<RenderDeviceInfo> onlineList,
+        string[] pinnedIds,
+        string defaultLabel,
+        string offlineSuffix,
+        string savedDeviceFallback)
+    {
+        if (collection.Count == 0 || collection[0].Id != "")
+        {
+            collection.Insert(0, new MonitorDeviceItem
+            {
+                Id = "",
+                Name = defaultLabel,
+                BaseName = defaultLabel
+            });
+        }
+        else
+        {
+            collection[0].BaseName = defaultLabel;
+            if (collection[0].Name != defaultLabel)
+                collection[0].Name = defaultLabel;
+        }
+
+        var toRemove = collection
+            .Where(d => d.Id != "" && !onlineList.Any(l => l.Id == d.Id) && !pinnedIds.Contains(d.Id))
+            .ToList();
+        foreach (var r in toRemove) collection.Remove(r);
+
+        foreach (var d in collection)
+        {
+            if (d.Id == "") continue;
+            var online = onlineList.FirstOrDefault(l => l.Id == d.Id);
+            if (online != null)
+            {
+                d.BaseName = online.Name;
+                if (d.Name != online.Name) d.Name = online.Name;
+            }
+            else
+            {
+                string baseName = string.IsNullOrEmpty(d.BaseName) ? savedDeviceFallback : d.BaseName;
+                d.BaseName = baseName;
+                string display = baseName + offlineSuffix;
+                if (d.Name != display) d.Name = display;
+            }
+        }
+
+        foreach (var l in onlineList)
+        {
+            if (!collection.Any(d => d.Id == l.Id))
+                collection.Add(new MonitorDeviceItem { Id = l.Id, Name = l.Name, BaseName = l.Name });
+        }
+
+        foreach (string pinnedId in pinnedIds)
+        {
+            if (!string.IsNullOrEmpty(pinnedId) && !collection.Any(d => d.Id == pinnedId))
+            {
+                collection.Add(new MonitorDeviceItem
+                {
+                    Id = pinnedId,
+                    BaseName = savedDeviceFallback,
+                    Name = savedDeviceFallback + offlineSuffix
+                });
+            }
+        }
+    }
+
+    /// <summary>界面语言切换后即时刷新设备列表中的“系统默认”项和离线后缀，避免等待 2s 轮询或后缀叠加。</summary>
+    public void OnLanguageChanged()
+    {
+        string defaultDeviceLabel = Application.Current?.TryFindResource("StrMonitorDefaultDevice") as string ?? "System default";
+        string offlineSuffix = Application.Current?.TryFindResource("StrDeviceOfflineSuffix") as string ?? " (Offline)";
+        string savedDeviceFallback = Application.Current?.TryFindResource("StrSavedDeviceFallback") as string ?? "Saved device";
+
+        RefreshCollectionLanguageLabels(MonitorDevices, defaultDeviceLabel, offlineSuffix, savedDeviceFallback);
+        RefreshCollectionLanguageLabels(AecReferenceDevices, defaultDeviceLabel, offlineSuffix, savedDeviceFallback);
+        foreach (var m in MicDevices)
+        {
+            if (!string.IsNullOrEmpty(m.BaseName) && m.Name != m.BaseName)
+                m.Name = m.BaseName + offlineSuffix;
+        }
+    }
+
+    private static void RefreshCollectionLanguageLabels(
+        ObservableCollection<MonitorDeviceItem> collection,
+        string defaultLabel,
+        string offlineSuffix,
+        string savedDeviceFallback)
+    {
+        foreach (var d in collection)
+        {
+            if (d.Id == "")
+            {
+                d.BaseName = defaultLabel;
+                d.Name = defaultLabel;
+            }
+            else if (!string.IsNullOrEmpty(d.BaseName) && d.Name != d.BaseName)
+            {
+                bool isFallback = string.Equals(d.BaseName, "Saved device", StringComparison.Ordinal) ||
+                                  string.Equals(d.BaseName, "已保存设备", StringComparison.Ordinal) ||
+                                  string.Equals(d.BaseName, "已儲存裝置", StringComparison.Ordinal) ||
+                                  string.Equals(d.BaseName, "保存済みデバイス", StringComparison.Ordinal) ||
+                                  string.Equals(d.BaseName, "저장된 장치", StringComparison.Ordinal);
+                if (isFallback) d.BaseName = savedDeviceFallback;
+                d.Name = d.BaseName + offlineSuffix;
+            }
+        }
     }
 
     /// <summary>
     /// 启动时根据 AutoStartPipeline 自动接上次的源+麦克风并开始混音。只尝试一次。(Req 5.4-5.8)
     /// 关闭时（默认）不做任何事，也不显示任何缺失提示。
     /// </summary>
-    private void TryAutoStartPipeline()
+    private bool TryAutoStartPipeline()
     {
-        if (_autoStartAttempted) return;
-        if (!_settings.AutoStartPipeline) return; // Req 5.8：关闭时静默
+        if (_autoStartAttempted) return false;
+        if (!_settings.AutoStartPipeline) return false; // Req 5.8：关闭时静默
         // ★ 决定恢复到哪种状态：
         //   LastWasRunning=true   → 完整恢复混音（StartPipeline）
-        //   LastWasMicPassthrough=true → 恢复到麦克风直通（StartPipeline 后立刻 StopPipeline，
-        //                                由于 MicPassthrough 已勾选，会走 StopAppOnly 进入直通）
+        //   LastWasMicPassthrough=true → 恢复到麦克风直通
         //   都为 false             → 用户上次完全停止过，本次保持 Idle，不自启
         bool resumeFull = _settings.LastWasRunning;
         bool resumePassthrough = _settings.LastWasMicPassthrough;
         if (!resumeFull && !resumePassthrough)
         {
             _autoStartAttempted = true;
-            return;
+            return false;
         }
         _autoStartAttempted = true;
 
@@ -470,59 +689,73 @@ public partial class MainViewModel : ObservableObject
                 // 麦克风直通不依赖音频源进程，能开就开，比干等着 Idle 体验好
                 Serilog.Log.Information("TryAutoStartPipeline: 恢复麦克风直通（无音频源）");
                 _ = RestorePassthroughWithoutSourceAsync(mic.Id);
+                return true;
             }
-            return;
+            return false;
         }
         if (mic == null)
         {
             // Req 5.7：上次的麦克风不可用
-            StatusText = Application.Current.TryFindResource("StrAutoStartNoMic") as string
+            StatusText = Application.Current?.TryFindResource("StrAutoStartNoMic") as string
                          ?? "Last microphone not found — pipeline not started";
-            return;
+            return false;
         }
 
         // Req 5.5：两者都可用 → 自动启动
         SelectedProcess = proc;
         SelectedMic = mic;
 
-        // 异步启动，启动完成后若是直通模式则立刻 StopAppOnly 切到直通状态
+        // 异步启动，启动完成后若是直通模式则直接走直通入口
         _ = ResumeAsync(resumePassthrough);
+        return true;
     }
 
     /// <summary>
     /// 启动管线后按上次的状态决定是否切到直通：
-    /// resumePassthrough=true → 启动 → 立刻按 Stop（MicPassthrough 已勾选 → StopAppOnly 进入直通）
+    /// resumePassthrough=true → 直接走直通入口（不经过完整混音，防止启动瞬间泄露 App 音频）
     /// resumePassthrough=false → 正常完整运行
     /// </summary>
     private async Task ResumeAsync(bool resumePassthrough)
     {
-        await StartPipelineCommand.ExecuteAsync(null);
-        if (resumePassthrough && IsRunning)
+        if (resumePassthrough && SelectedMic != null)
         {
-            // MicPassthrough 此时应已被构造函数恢复为 true（持久化勾选）
-            // → StopPipeline 会走 MicPassthrough 分支，调 StopAppOnly 进入直通
-            await StopPipelineCommand.ExecuteAsync(null);
+            await RestorePassthroughWithoutSourceAsync(SelectedMic.Id);
+            if (SelectedProcess != null)
+                _pipeline.ResumeLoopbackForAec(SelectedProcess.Pid);
+            return;
         }
+        await StartPipelineCommand.ExecuteAsync(null);
     }
 
-    /// <summary>
-    /// 无音频源进程时直接恢复麦克风直通（用于非正常重启后的直通态恢复）。
-    /// 绕过 StartPipeline 对 SelectedProcess 的要求，直接调 PipelineManager.StartMicPassthroughAsync。
-    /// </summary>
     private async Task RestorePassthroughWithoutSourceAsync(string micId)
     {
+        if (!IsCableAvailable) return;
+        if (Audio.MicCapturer.IsLoopbackDeviceId(micId))
+        {
+            Serilog.Log.Warning("TryAutoStartPipeline: 拒绝回环设备作为直通麦克风 {Id}", micId);
+            return;
+        }
+        int requestEpoch = ++_modeRequestEpoch;
+        bool setRunningMic = false;
         try
         {
             PeakMonitor.SetRunningMic(micId);
+            setRunningMic = true;
             await _pipeline.StartMicPassthroughAsync(micId);
-            _isMicPassthroughActive = true;
-            IsRunning = false; // 直通不算"混音中"，保持 UI 显示停止状态
-            StatusText = Application.Current.TryFindResource("StrMicPassthrough") as string
-                         ?? "麦克风直通中";
+            if (requestEpoch != _modeRequestEpoch || !_pipeline.IsWriterActive)
+            {
+                if (requestEpoch == _modeRequestEpoch && !MonitorEnabled && !_pipeline.IsWriterActive)
+                    PeakMonitor.SetRunningMic(null);
+                return;
+            }
+            SetPipelineMode(PipelineUiMode.MicPassthrough);
+            StatusText = "🎤 麦克风直通中";
             Serilog.Log.Information("TryAutoStartPipeline: 麦克风直通恢复成功");
         }
         catch (Exception ex)
         {
+            if (setRunningMic && requestEpoch == _modeRequestEpoch && !MonitorEnabled && !_pipeline.IsWriterActive)
+                PeakMonitor.SetRunningMic(null);
             Serilog.Log.Error(ex, "TryAutoStartPipeline: 恢复麦克风直通失败");
         }
     }
@@ -535,13 +768,13 @@ public partial class MainViewModel : ObservableObject
 
         if (SelectedProcess == null)
         {
-            StatusText = Application.Current.TryFindResource("StrNoSource") as string ?? "Please select an app source";
+            StatusText = Application.Current?.TryFindResource("StrNoSource") as string ?? "Please select an app source";
             Serilog.Log.Warning("StartPipeline: 未选择音频源，已阻止启动");
             return;
         }
         if (SelectedMic == null)
         {
-            StatusText = Application.Current.TryFindResource("StrNoSource") as string ?? "Please select a microphone";
+            StatusText = Application.Current?.TryFindResource("StrNoSource") as string ?? "Please select a microphone";
             Serilog.Log.Warning("StartPipeline: 未选择麦克风，已阻止启动");
             return;
         }
@@ -570,11 +803,13 @@ public partial class MainViewModel : ObservableObject
 
         try
         {
+            int requestEpoch = ++_modeRequestEpoch;
             StatusText = "Starting...";
             _pipeline.AppGain = AppGain;
             _pipeline.MicGain = MicGain;
             await _pipeline.StartAsync(SelectedProcess.Pid, SelectedMic.Id);
-            IsRunning = true;
+            if (requestEpoch != _modeRequestEpoch || !_pipeline.IsMixingActive) return;
+            SetPipelineMode(PipelineUiMode.Mixing);
             StatusText = $"Running: {SelectedProcess.Name} + Mic";
             Serilog.Log.Information("管线启动: 源={Source}(PID {Pid}) 麦克风={Mic} App增益={AppGain:P0} 麦增益={MicGain:P0} 降噪={Denoise}",
                 SelectedProcess.Name, SelectedProcess.Pid, SelectedMic.Name, AppGain, MicGain,
@@ -602,30 +837,37 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task StopPipeline()
     {
-        // ★ 用户主动停止 → 标记本次会话状态，下次启动按相同状态恢复
-        // （遵循"上次关掉是什么样，本次启动就是什么样"的预期）
-        _settings.LastWasRunning = false; // 完整运行已结束
-        _settings.LastWasMicPassthrough = MicPassthrough; // 若勾了直通，记下进入了直通状态
-        _settings.Save();
+        int stopEpoch = ++_modeRequestEpoch;
+        _settings.LastWasRunning = false;
+        _settings.LastWasMicPassthrough = MicPassthrough;
+        PersistSettings();
 
         if (MicPassthrough)
         {
-            // 仅停止 App 音频，保留麦克风直通（麦克风仍被 MicCapturer 占用）
             _pipeline.StopAppOnly();
-            _isMicPassthroughActive = true;
-            IsRunning = false;
+            SetPipelineMode(PipelineUiMode.MicPassthrough);
             StatusText = "🎤 麦克风直通中";
             Serilog.Log.Information("管线停止 App 音频，保留麦克风直通");
+
+            string? micId = SelectedMic?.Id;
+            if (!string.IsNullOrEmpty(micId) && Audio.MicCapturer.IsLoopbackDeviceId(micId))
+                micId = null;
+            bool ready = await _pipeline.EnsurePassthroughReadyAsync(micId);
+            if (stopEpoch != _modeRequestEpoch) return;
+            if (!ready)
+            {
+                SetPipelineMode(MonitorEnabled ? PipelineUiMode.StandaloneMonitor : PipelineUiMode.Idle);
+                StatusText = "Stopped";
+                if (!MonitorEnabled)
+                    PeakMonitor.SetRunningMic(null);
+            }
         }
         else
         {
             await _pipeline.StopAsync();
-            _isMicPassthroughActive = false;
-            IsRunning = false;
+            if (stopEpoch != _modeRequestEpoch) return;
+            SetPipelineMode(MonitorEnabled ? PipelineUiMode.StandaloneMonitor : PipelineUiMode.Idle);
             StatusText = "Stopped";
-            // ★ StopAsync 内部：监听开着时会保留 MicCapturer 喂监听（standalone 模式），
-            //   此时麦克风仍被占用，不能告诉 PeakMonitor 已释放（否则它会开静默监听抢设备）。
-            //   只有监听也关了、mic 真被释放时，才恢复 PeakMonitor 的静默测电平。
             if (!MonitorEnabled)
                 PeakMonitor.SetRunningMic(null);
             Serilog.Log.Information("管线已完全停止");
@@ -634,31 +876,43 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnMicPassthroughChanged(bool value)
     {
-        // ★ 持久化：勾选状态保存到 settings，下次启动恢复
         _settings.MicPassthrough = value;
         PersistSettings();
 
-        // 取消勾选时，如果正在直通，则完全停止
-        if (!value && _isMicPassthroughActive)
+        // 仅在当前确实处于互斥的 MicPassthrough 模式时才停掉直通，绝不误停 Mixing 模式。
+        if (!value && _pipelineMode == PipelineUiMode.MicPassthrough)
         {
-            // ★ 必须 await，否则后续状态更新可能在 StopAsync 完成前执行，
-            //   用户快速点"开始"时会和未完成的 Stop 重叠
             _ = StopPassthroughAsync();
         }
     }
 
-    /// <summary>取消直通时的异步停止，确保 StopAsync 完成后再更新状态。</summary>
     private async Task StopPassthroughAsync()
     {
+        if (_pipelineMode != PipelineUiMode.MicPassthrough) return;
+        int stopEpoch = ++_modeRequestEpoch;
         await _pipeline.StopAsync();
-        _isMicPassthroughActive = false;
-        StatusText = "Stopped";
-        // ★ 同 StopPipeline：监听开着时 StopAsync 保留了 mic 喂监听，不能误报麦克风已释放
-        if (!MonitorEnabled)
-            PeakMonitor.SetRunningMic(null);
-        // ★ 直通已结束（用户取消勾选），清掉直通状态标记
+        if (stopEpoch != _modeRequestEpoch) return;
+        if (_pipelineMode == PipelineUiMode.MicPassthrough)
+        {
+            SetPipelineMode(MonitorEnabled ? PipelineUiMode.StandaloneMonitor : PipelineUiMode.Idle);
+            StatusText = "Stopped";
+            if (!MonitorEnabled)
+                PeakMonitor.SetRunningMic(null);
+        }
         _settings.LastWasMicPassthrough = false;
-        _settings.Save();
+        PersistSettings();
+    }
+
+    /// <summary>
+    /// 异步切换混音管线启停并返回最终 IsRunning 状态（供全局热键准确播报切换结果）。(Req 2.7, 2.8)
+    /// </summary>
+    public async Task<bool> TogglePipelineAsync()
+    {
+        if (IsRunning)
+            await StopPipelineCommand.ExecuteAsync(null);
+        else
+            await StartPipelineCommand.ExecuteAsync(null);
+        return IsRunning;
     }
 
     /// <summary>
@@ -667,13 +921,11 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public void TogglePipeline()
     {
-        Application.Current.Dispatcher.Invoke(() =>
-        {
-            if (IsRunning)
-                _ = StopPipelineCommand.ExecuteAsync(null);
-            else
-                _ = StartPipelineCommand.ExecuteAsync(null);
-        });
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null)
+            dispatcher.Invoke(() => { _ = TogglePipelineAsync(); });
+        else
+            _ = TogglePipelineAsync();
     }
 
     /// <summary>
@@ -681,18 +933,26 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public void ToggleMicMute()
     {
-        Application.Current.Dispatcher.Invoke(() => IsMicMuted = !IsMicMuted);
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null)
+            dispatcher.Invoke(() => IsMicMuted = !IsMicMuted);
+        else
+            IsMicMuted = !IsMicMuted;
     }
 
     partial void OnIsMicMutedChanged(bool value)
     {
         _pipeline.MicMuted = value;
         Serilog.Log.Information("麦克风静音: {State}", value ? "开" : "关");
-        // 状态栏反馈：静音时提示，取消静音时恢复运行/就绪状态
+        // 状态栏反馈：静音时提示，取消静音时按当前模式恢复（含直通态）
         if (value)
-            StatusText = Application.Current.TryFindResource("StrMicMuted") as string ?? "Mic muted";
+            StatusText = Application.Current?.TryFindResource("StrMicMuted") as string ?? "Mic muted";
+        else if (IsRunning)
+            StatusText = $"Running: {SelectedProcess?.Name} + Mic";
+        else if (_isMicPassthroughActive)
+            StatusText = "🎤 麦克风直通中";
         else
-            StatusText = IsRunning ? $"Running: {SelectedProcess?.Name} + Mic" : "Ready";
+            StatusText = "Ready";
     }
 
     // ════════════ 内嵌设置面板 ════════════
@@ -703,37 +963,45 @@ public partial class MainViewModel : ObservableObject
         _hotkeyManager = hotkeys;
         _autoStartService = autoStart;
 
+        bool prevLoading = _settingsLoading;
         _settingsLoading = true;
-        MinimizeToTray = _settings.MinimizeToTray;
-        NoiseGateEnabled = _settings.NoiseGateEnabled;
-        NoiseGateThreshold = _settings.NoiseGateThreshold;
-        DenoiseStrength = _settings.DenoiseStrength;
-        EchoCancellationEnabled = _settings.EchoCancellationEnabled;
-        AllowAggregateAecReference = _settings.AllowAggregateAecReference;
-        MonitorEnabled = _settings.MonitorEnabled;
-        MonitorApp = _settings.MonitorApp;
-        MonitorMic = _settings.MonitorMic;
-        MonitorGain = _settings.MonitorGain;
-        try { AutoStartBoot = _autoStartService.IsEnabled(); } catch { AutoStartBoot = _settings.AutoStartBoot; }
-        _settings.AutoStartBoot = AutoStartBoot;
-        AutoStartPipelineSetting = _settings.AutoStartPipeline;
-        StartMinimized = _settings.StartMinimized;
-        AutoCheckUpdate = _settings.AutoCheckUpdate;
-        // ★ 加载代理设置并应用到 UpdateService
-        ProxyMode = _settings.ProxyMode;
-        ProxyHttpAddr = _settings.ProxyHttpAddr;
-        ProxySocksAddr = _settings.ProxySocksAddr;
-        ProxyUrlPrefix = _settings.ProxyUrlPrefix;
-        _updateService.ApplyProxySettings(_settings.ProxyMode, ProxyAddress);
-        // ★ 通知所有派生属性（_settingsLoading=true 时 OnProxyModeChanged 被跳过，这里手动通知）
-        OnPropertyChanged(nameof(HasProxy));
-        OnPropertyChanged(nameof(IsProxyHttp));
-        OnPropertyChanged(nameof(IsProxySocks5));
-        OnPropertyChanged(nameof(IsProxyUrlPrefix));
-        OnPropertyChanged(nameof(ProxyAddress));
-        MuteHotkey = _settings.MuteHotkey;
-        PipelineHotkey = _settings.PipelineHotkey;
-        _settingsLoading = false;
+        try
+        {
+            MinimizeToTray = _settings.MinimizeToTray;
+            NoiseGateEnabled = _settings.NoiseGateEnabled;
+            NoiseGateThreshold = _settings.NoiseGateThreshold;
+            DenoiseStrength = _settings.DenoiseStrength;
+            EchoCancellationEnabled = _settings.EchoCancellationEnabled;
+            AllowAggregateAecReference = _settings.AllowAggregateAecReference;
+            MonitorEnabled = _settings.MonitorEnabled;
+            MonitorApp = _settings.MonitorApp;
+            MonitorMic = _settings.MonitorMic;
+            MonitorGain = _settings.MonitorGain;
+            try { AutoStartBoot = _autoStartService.IsEnabled(); } catch { AutoStartBoot = _settings.AutoStartBoot; }
+            _settings.AutoStartBoot = AutoStartBoot;
+            AutoStartPipelineSetting = _settings.AutoStartPipeline;
+            StartMinimized = _settings.StartMinimized;
+            AutoCheckUpdate = _settings.AutoCheckUpdate;
+            // ★ 加载代理设置并应用到 UpdateService（异常安全降级）
+            ProxyMode = _settings.ProxyMode;
+            ProxyHttpAddr = _settings.ProxyHttpAddr;
+            ProxySocksAddr = _settings.ProxySocksAddr;
+            ProxyUrlPrefix = _settings.ProxyUrlPrefix;
+            try { _updateService.ApplyProxySettings(_settings.ProxyMode, ProxyAddress); }
+            catch (Exception ex) { Serilog.Log.Warning(ex, "InitSettings: 应用下载代理设置失败，已降级直连"); }
+            // ★ 通知所有派生属性（_settingsLoading=true 时 OnProxyModeChanged 被跳过，这里手动通知）
+            OnPropertyChanged(nameof(HasProxy));
+            OnPropertyChanged(nameof(IsProxyHttp));
+            OnPropertyChanged(nameof(IsProxySocks5));
+            OnPropertyChanged(nameof(IsProxyUrlPrefix));
+            OnPropertyChanged(nameof(ProxyAddress));
+            MuteHotkey = _settings.MuteHotkey;
+            PipelineHotkey = _settings.PipelineHotkey;
+        }
+        finally
+        {
+            _settingsLoading = prevLoading;
+        }
 
         // ★ 启动时自动检查更新（开关开启时，延迟 5 秒后台静默检查；
         //    silent 模式：没新版或网络失败都不打扰用户，只在有新版时弹询问；
@@ -742,13 +1010,42 @@ public partial class MainViewModel : ObservableObject
             _ = Task.Run(async () =>
             {
                 await Task.Delay(5000);
-                await Application.Current.Dispatcher.InvokeAsync(() => CheckUpdateSilent());
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher != null)
+                    await dispatcher.InvokeAsync(() => CheckUpdateSilent());
             });
     }
 
     private void PersistSettings()
     {
         if (_settingsLoading) return;
+        _settingsSaveTimer?.Stop();
+        _settingsSavePending = false;
+        _settings.Save();
+    }
+
+    /// <summary>高频滑块拖动去抖存盘（250 ms），退出时强制刷盘，避免 UI 线程频繁同步写文件。</summary>
+    private void PersistSettingsDebounced()
+    {
+        if (_settingsLoading) return;
+        _settingsSavePending = true;
+        if (_settingsSaveTimer != null)
+        {
+            _settingsSaveTimer.Stop();
+            _settingsSaveTimer.Start();
+        }
+        else
+        {
+            _settingsSavePending = false;
+            _settings.Save();
+        }
+    }
+
+    private void FlushPendingSettingsSave()
+    {
+        _settingsSaveTimer?.Stop();
+        if (!_settingsSavePending) return;
+        _settingsSavePending = false;
         _settings.Save();
     }
 
@@ -770,15 +1067,17 @@ public partial class MainViewModel : ObservableObject
     {
         _pipeline.NoiseGateThreshold = value;
         _settings.NoiseGateThreshold = value;
-        PersistSettings();
+        PersistSettingsDebounced();
     }
 
     partial void OnDenoiseStrengthChanged(float value)
     {
-        _pipeline.DenoiseStrength = value; // 即时应用（仅 Mic_Path）
-        _settings.DenoiseStrength = value;
-        // 滑块拖动属高频，不打日志（避免刷屏）
-        PersistSettings();
+        float normalized = float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : DeepFilterNetFrameProcessor.DefaultStrength;
+        // 与界面 {0:P0} 语义一致：小于 0.5% 显示为 0%，同步按 0 旁路处理。
+        if (normalized < MicrophoneFrameProcessor.NativeDenoiseBypassThreshold) normalized = 0f;
+        _pipeline.DenoiseStrength = normalized;
+        _settings.DenoiseStrength = normalized;
+        PersistSettingsDebounced();
     }
 
     partial void OnEchoCancellationEnabledChanged(bool value)
@@ -818,12 +1117,28 @@ public partial class MainViewModel : ObservableObject
         //   开：确保 mic 在采 + 监听链启动（VB-Cable 停了就自驱动混音引擎）
         //   关：若 VB-Cable 没在跑，释放为监听单独拉起的 mic + 清波形
         if (_settingsLoading) return;
+        _initialStandaloneMonitorAttempted = true;
         // 监听恢复与管线启停必须通过 PipelineManager 的同一生命周期 gate，
         // 防止启动时并发创建两条 MicCapturer。异步 fire-and-forget 不阻塞 UI。
         if (value)
-            _ = _pipeline.EnsureMonitorRunningAsync(SelectedMic?.Id ?? "");
+        {
+            string micId = SelectedMic?.Id ?? "";
+            if (!string.IsNullOrEmpty(micId) && Audio.MicCapturer.IsLoopbackDeviceId(micId))
+            {
+                StatusText = "⚠ 不能选择 CABLE Output 作为麦克风（会产生回音）";
+                Serilog.Log.Warning("OnMonitorEnabledChanged: 拒绝回环设备作为监听麦克风 {Id}", micId);
+                return;
+            }
+            if (_pipelineMode == PipelineUiMode.Idle)
+                SetPipelineMode(PipelineUiMode.StandaloneMonitor);
+            _ = _pipeline.EnsureMonitorRunningAsync(micId);
+        }
         else
+        {
+            if (_pipelineMode == PipelineUiMode.StandaloneMonitor)
+                SetPipelineMode(PipelineUiMode.Idle);
             _ = _pipeline.StopMonitorStandaloneAsync();
+        }
     }
 
     partial void OnMonitorAppChanged(bool value)
@@ -856,7 +1171,7 @@ public partial class MainViewModel : ObservableObject
     {
         _pipeline.MonitorGain = value; // 即时应用（仅监听信号，不影响 VB-Cable）
         _settings.MonitorGain = value;
-        PersistSettings(); // 滑块高频，不打日志
+        PersistSettingsDebounced();
     }
 
     partial void OnAutoStartBootChanged(bool value)
@@ -901,7 +1216,8 @@ public partial class MainViewModel : ObservableObject
             "urlprefix" => ProxyUrlPrefix,
             _ => ""
         };
-        _updateService.ApplyProxySettings(value, addr);
+        try { _updateService.ApplyProxySettings(value, addr); }
+        catch (Exception ex) { Serilog.Log.Warning(ex, "OnProxyModeChanged: 应用代理失败，已降级直连"); }
         Serilog.Log.Information("下载代理模式: {Mode}", value);
         // 通知所有派生属性（包括 ProxyAddress，让输入框显示新模式的地址）
         OnPropertyChanged(nameof(HasProxy));
@@ -926,7 +1242,8 @@ public partial class MainViewModel : ObservableObject
             case "socks5": _settings.ProxySocksAddr = addr; break;
             case "urlprefix": _settings.ProxyUrlPrefix = addr; break;
         }
-        _updateService.ApplyProxySettings(ProxyMode, addr);
+        try { _updateService.ApplyProxySettings(ProxyMode, addr); }
+        catch (Exception ex) { Serilog.Log.Warning(ex, "SaveProxy: 应用代理失败，已降级直连"); }
         Serilog.Log.Information("下载代理地址已保存: {Addr} (模式={Mode})", addr, ProxyMode);
         PersistSettings();
     }
@@ -1129,20 +1446,21 @@ public partial class MainViewModel : ObservableObject
     {
         _pipeline.AppGain = value;
         _settings.AppGain = value;
-        PersistSettings(); // ★ 拖滑块即时存盘（PersistSettings 带 _settingsLoading 守卫）
+        PersistSettingsDebounced();
     }
 
     partial void OnMicGainChanged(float value)
     {
         _pipeline.MicGain = value;
         _settings.MicGain = value;
-        PersistSettings(); // ★ 拖滑块即时存盘
+        PersistSettingsDebounced();
     }
 
     partial void OnSelectedProcessChanged(AudioProcessItem? value)
     {
         if (value != null)
             Serilog.Log.Information("已选择音频源: {Name}(PID {Pid})", value.Name, value.Pid);
+        if (_suppressSelectionSideEffects) return;
         if (IsRunning && value != null && SelectedMic != null)
             _ = StartPipelineCommand.ExecuteAsync(null);
         // ★ 直通模式下选新音频源：恢复 loopback 运行（喂 AEC 参考），但不混入输出。
@@ -1162,6 +1480,7 @@ public partial class MainViewModel : ObservableObject
             // ★ 诊断"跳麦克风"bug：记录每次变化的完整信息，便于定位是谁触发的
             Serilog.Log.Information("已选择麦克风: {Name} (Id={Id}) IsRunning={Run} Passthrough={Pt}",
                 value.Name, value.Id, IsRunning, _isMicPassthroughActive);
+        if (_suppressSelectionSideEffects) return;
         if (IsRunning && value != null && SelectedProcess != null)
             _ = StartPipelineCommand.ExecuteAsync(null);
         // ★ 直通状态下换麦克风：直接走 StartMicPassthroughAsync（不临时开启 App 混音，不闪动 IsRunning，
@@ -1172,16 +1491,29 @@ public partial class MainViewModel : ObservableObject
         }
         // ★ standalone 监听场景（已停止混音但监听开着，IsRunning=false）：
         //   换麦克风时 IsRunning 分支不会触发，需要主动让监听切到新麦克风，否则还在听旧麦克风。
-        //   ★ Task.Run：EnsureMonitorRunning -> EnsureStarted -> lock(_sync) 内有慢 COM 调用
-        //   (MMDeviceEnumerator + WasapiOut 构造)，不能在 UI 线程同步调——否则如果后台线程恰好
-        //   持着 _sync 做 WasapiOut 初始化，UI 线程等 _sync 就会立即卡死（这是切麦立即卡死的真正根因）。
         else if (!IsRunning && !_isMicPassthroughActive && MonitorEnabled && value != null)
+        {
+            if (Audio.MicCapturer.IsLoopbackDeviceId(value.Id))
+            {
+                StatusText = "⚠ 不能选择 CABLE Output 作为麦克风（会产生回音）";
+                Serilog.Log.Warning("OnSelectedMicChanged: 拒绝回环设备作为监听麦克风 {Id}", value.Id);
+                return;
+            }
+            if (_pipelineMode == PipelineUiMode.Idle)
+                SetPipelineMode(PipelineUiMode.StandaloneMonitor);
             _ = _pipeline.EnsureMonitorRunningAsync(value.Id);
+        }
     }
 
     /// <summary>直通模式下串行切换麦克风（合并快速连续切换为最新目标，保持直通态不混入 App 音频）。</summary>
     private async Task SwitchPassthroughMicAsync(string micId)
     {
+        if (Audio.MicCapturer.IsLoopbackDeviceId(micId))
+        {
+            StatusText = "⚠ 不能选择 CABLE Output 作为麦克风（会产生回音）";
+            Serilog.Log.Warning("SwitchPassthroughMicAsync: 拒绝回环设备作为直通麦克风 {Id}", micId);
+            return;
+        }
         _pendingPassthroughMicId = micId;
         if (_passthroughSwitching) return;
         _passthroughSwitching = true;
@@ -1191,10 +1523,14 @@ public partial class MainViewModel : ObservableObject
             {
                 string nextMicId = _pendingPassthroughMicId;
                 _pendingPassthroughMicId = null;
+                if (Audio.MicCapturer.IsLoopbackDeviceId(nextMicId)) continue;
                 PeakMonitor.SetRunningMic(nextMicId);
                 await _pipeline.StartMicPassthroughAsync(nextMicId);
-                _settings.LastMicDeviceId = nextMicId;
-                PersistSettings();
+                if (!IsRunning && _isMicPassthroughActive)
+                {
+                    _settings.LastMicDeviceId = nextMicId;
+                    PersistSettings();
+                }
             }
         }
         catch (Exception ex)
@@ -1226,7 +1562,7 @@ public partial class MainViewModel : ObservableObject
         if (IsCableAvailable)
         {
             MessageBox.Show(
-                (Application.Current.TryFindResource("StrCableOk") as string
+                (Application.Current?.TryFindResource("StrCableOk") as string
                  ?? "VB-Cable 驱动状态正常，无需修复。"),
                 "VoicePipe", MessageBoxButton.OK, MessageBoxImage.Information);
             Serilog.Log.Information("RepairVbCable: VB-Cable 正常，无需修复");
@@ -1239,39 +1575,46 @@ public partial class MainViewModel : ObservableObject
         if (!System.IO.File.Exists(setupExe))
         {
             // 安装器不存在（可能是开发环境或便携版），提示手动下载
-            StatusText = Application.Current.TryFindResource("StrNoCable") as string ?? "VB-Cable not detected";
+            StatusText = Application.Current?.TryFindResource("StrNoCable") as string ?? "VB-Cable not detected";
             Serilog.Log.Warning("TryRepairVbCable: 安装器不存在: {Path}", setupExe);
 
             var dlResult = MessageBox.Show(
-                (Application.Current.TryFindResource("StrCableRepairManual") as string
+                (Application.Current?.TryFindResource("StrCableRepairManual") as string
                  ?? "VB-Cable 虚拟声卡驱动未检测到。\n\n请前往 https://vb-audio.com/Cable/ 下载安装后重启电脑。\n\n是否打开下载页面？"),
                 "VoicePipe",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (dlResult == MessageBoxResult.Yes)
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                try
                 {
-                    FileName = "https://vb-audio.com/Cable/",
-                    UseShellExecute = true
-                });
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "https://vb-audio.com/Cable/",
+                        UseShellExecute = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Warning(ex, "RepairVbCable: 无法打开浏览器下载页");
+                }
             }
             return;
         }
 
         // 2. 提示用户：检测到 VB-Cable 损坏/缺失，是否尝试修复
         var answer = MessageBox.Show(
-            (Application.Current.TryFindResource("StrCableRepairPrompt") as string
+            (Application.Current?.TryFindResource("StrCableRepairPrompt") as string
              ?? "检测到 VB-Cable 虚拟声卡驱动异常，VoicePipe 无法正常工作。\n\n是否尝试修复？（将卸载并重新安装 VB-Cable 驱动，需要管理员权限）"),
             "VoicePipe",
             MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (answer != MessageBoxResult.Yes)
         {
-            StatusText = Application.Current.TryFindResource("StrNoCable") as string ?? "VB-Cable not detected";
+            StatusText = Application.Current?.TryFindResource("StrNoCable") as string ?? "VB-Cable not detected";
             return;
         }
 
         // 3. 执行修复（UI 线程阻塞尽量短，实际安装在后台等待）
-        StatusText = Application.Current.TryFindResource("StrCableRepairing") as string ?? "正在修复 VB-Cable 驱动...";
+        StatusText = Application.Current?.TryFindResource("StrCableRepairing") as string ?? "正在修复 VB-Cable 驱动...";
         Serilog.Log.Information("TryRepairVbCable: 开始修复 → {Path}", setupExe);
 
         bool success = await Task.Run(() =>
@@ -1337,46 +1680,60 @@ public partial class MainViewModel : ObservableObject
 
         if (success || IsCableAvailable)
         {
-            StatusText = Application.Current.TryFindResource("StrCableRepaired") as string ?? "VB-Cable 修复成功！";
+            StatusText = Application.Current?.TryFindResource("StrCableRepaired") as string ?? "VB-Cable 修复成功！";
             Serilog.Log.Information("RepairVbCable: 修复成功");
 
             // ★ 提示用户重启电脑以使驱动完全生效
             var restart = MessageBox.Show(
-                (Application.Current.TryFindResource("StrCableRepairRestart") as string
+                (Application.Current?.TryFindResource("StrCableRepairRestart") as string
                  ?? "VB-Cable 驱动已重新安装！\n\n建议立即重启电脑，让虚拟声卡驱动完全生效。\n\n是否现在重启？"),
                 "VoicePipe", MessageBoxButton.YesNo, MessageBoxImage.Information);
             if (restart == MessageBoxResult.Yes)
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                try
                 {
-                    FileName = "shutdown",
-                    Arguments = "/r /t 5 /c \"VoicePipe: VB-Cable 驱动修复完成，正在重启...\"",
-                    UseShellExecute = true,
-                    CreateNoWindow = true
-                });
-                Application.Current.Shutdown();
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "shutdown",
+                        Arguments = "/r /t 5 /c \"VoicePipe: VB-Cable 驱动修复完成，正在重启...\"",
+                        UseShellExecute = true,
+                        CreateNoWindow = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Warning(ex, "RepairVbCable: 启动系统重启命令失败");
+                }
+                App.RequestShutdown();
             }
         }
         else
         {
-            StatusText = Application.Current.TryFindResource("StrCableRepairFail") as string ?? "VB-Cable 修复失败";
+            StatusText = Application.Current?.TryFindResource("StrCableRepairFail") as string ?? "VB-Cable 修复失败";
             Serilog.Log.Warning("RepairVbCable: 修复后仍未检测到 VB-Cable");
 
             // 修复失败也提示重启：驱动可能已安装但需重启才能激活
             var restart = MessageBox.Show(
-                (Application.Current.TryFindResource("StrCableRepairFailRestart") as string
+                (Application.Current?.TryFindResource("StrCableRepairFailRestart") as string
                  ?? "VB-Cable 修复后仍未检测到驱动。\n\n驱动可能已安装但需要重启电脑才能生效。\n是否现在重启？\n\n如果重启后仍无法使用，请手动前往 https://vb-audio.com/Cable/ 下载安装。"),
                 "VoicePipe", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (restart == MessageBoxResult.Yes)
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                try
                 {
-                    FileName = "shutdown",
-                    Arguments = "/r /t 5 /c \"VoicePipe: VB-Cable 驱动修复完成，正在重启...\"",
-                    UseShellExecute = true,
-                    CreateNoWindow = true
-                });
-                Application.Current.Shutdown();
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "shutdown",
+                        Arguments = "/r /t 5 /c \"VoicePipe: VB-Cable 驱动修复完成，正在重启...\"",
+                        UseShellExecute = true,
+                        CreateNoWindow = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Warning(ex, "RepairVbCable: 启动系统重启命令失败");
+                }
+                App.RequestShutdown();
             }
         }
     }
@@ -1399,63 +1756,80 @@ public partial class MainViewModel : ObservableObject
 
         Serilog.Log.Information("RestartAudioService: 用户请求重启音频服务");
 
+        bool restartRefreshTimer = _refreshTimer.IsEnabled;
+        _refreshTimer.Stop();
         try
         {
-            // Wait for audio callbacks and COM resources to stop before restarting their service.
-            await StopPipelineCommand.ExecuteAsync(null);
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "RestartAudioService: failed to stop pipeline");
-            StatusText = "Could not stop VoicePipe audio pipeline";
-            return;
-        }
-
-        // 用 PowerShell 重启服务，通过 runas 提权
-        var script = "Restart-Service -Name Audiosrv -Force; " +
-                     "Restart-Service -Name AudioEndpointBuilder -Force; " +
-                     "Write-Output 'Audio services restarted successfully'";
-        var psi = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -Command \"{script}\"",
-            Verb = "runas", // UAC 提权
-            UseShellExecute = true,
-            CreateNoWindow = false,
-            WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal
-        };
-
-        try
-        {
-            var proc = System.Diagnostics.Process.Start(psi);
-            if (proc != null)
+            try
             {
-                await proc.WaitForExitAsync();
-                if (proc.ExitCode == 0)
+                _modeRequestEpoch++;
+                // 无条件释放所有音频会话（含直通、独立监听、AEC 参考与 PeakMonitor）并挂起维护锁，阻止重启期间重开流。
+                bool allStopped = await _pipeline.StopAllForServiceRestartAsync();
+                SetPipelineMode(PipelineUiMode.Idle);
+                PeakMonitor.SetRunningMic(null);
+                StatusText = allStopped ? "Stopped" : "⚠ 部分音频会话超时未完全停止";
+                if (!allStopped)
+                    return;
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "RestartAudioService: failed to stop pipeline");
+                StatusText = "Could not stop VoicePipe audio pipeline";
+                return;
+            }
+
+            // 用 PowerShell 重启服务，通过 runas 提权
+            var script = "Restart-Service -Name Audiosrv -Force; " +
+                         "Restart-Service -Name AudioEndpointBuilder -Force; " +
+                         "Write-Output 'Audio services restarted successfully'";
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -Command \"{script}\"",
+                Verb = "runas", // UAC 提权
+                UseShellExecute = true,
+                CreateNoWindow = false,
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal
+            };
+
+            try
+            {
+                var proc = System.Diagnostics.Process.Start(psi);
+                if (proc != null)
                 {
-                    Serilog.Log.Information("RestartAudioService: 音频服务重启成功");
-                    StatusText = "音频服务已重启，请重新启动管线";
-                    MessageBox.Show(
-                        "音频服务已重启成功。\n\n请重新启动管线。",
-                        "VoicePipe", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                else
-                {
-                    Serilog.Log.Warning("RestartAudioService: 音频服务重启返回非零退出码: {Code}", proc.ExitCode);
-                    StatusText = "音频服务重启可能失败";
+                    await proc.WaitForExitAsync();
+                    if (proc.ExitCode == 0)
+                    {
+                        Serilog.Log.Information("RestartAudioService: 音频服务重启成功");
+                        StatusText = "音频服务已重启，请重新启动管线";
+                        MessageBox.Show(
+                            "音频服务已重启成功。\n\n请重新启动管线。",
+                            "VoicePipe", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+                    else
+                    {
+                        Serilog.Log.Warning("RestartAudioService: 音频服务重启返回非零退出码: {Code}", proc.ExitCode);
+                        StatusText = "音频服务重启可能失败";
+                    }
                 }
             }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // 用户取消了 UAC 授权
+                Serilog.Log.Warning("RestartAudioService: 用户取消了 UAC 授权");
+                StatusText = "已取消";
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(ex, "RestartAudioService: 重启过程异常");
+                StatusText = $"重启失败: {ex.Message}";
+            }
         }
-        catch (System.ComponentModel.Win32Exception)
+        finally
         {
-            // 用户取消了 UAC 授权
-            Serilog.Log.Warning("RestartAudioService: 用户取消了 UAC 授权");
-            StatusText = "已取消";
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Error(ex, "RestartAudioService: 重启过程异常");
-            StatusText = $"重启失败: {ex.Message}";
+            _pipeline.EndServiceRestartMaintenance();
+            PeakMonitor.Start();
+            if (restartRefreshTimer) _refreshTimer.Start();
         }
     }
 
@@ -1464,9 +1838,10 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public void Cleanup()
     {
-        // ★ 停 UI 定时器（快，UI 线程同步即可）
+        // ★ 停 UI 定时器并把防抖中的设置立刻刷盘
         _refreshTimer.Stop();
         _waveformTimer.Stop();
+        FlushPendingSettingsSave();
         PeakMonitor.Stop();
 
         // ★ 管线 Dispose 全部 fire-and-forget 到后台线程：

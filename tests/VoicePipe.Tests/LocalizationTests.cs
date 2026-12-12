@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using Xunit;
 
@@ -19,12 +20,18 @@ public class LocalizationTests
 {
     private static readonly string[] Languages = { "en-US", "zh-CN", "zh-TW", "ja-JP", "ko-KR" };
 
-    private static readonly string[] NewKeys =
+    private static readonly string[] RequiredKeys =
     {
         "StrSettings", "StrSettingsTitle", "StrHotkeys", "StrHotkeyMuteMic", "StrHotkeyTogglePipeline",
         "StrHotkeyRecording", "StrHotkeyClear", "StrHotkeyConflict", "StrHotkeyNone", "StrTrayBehavior",
         "StrMinimizeToTray", "StrTrayShow", "StrTrayExit", "StrNoiseGate", "StrNoiseGateEnable",
-        "StrNoiseGateThreshold", "StrAutoStart", "StrAutoStartBoot", "StrAutoStartPipeline",
+        "StrNoiseGateThreshold", "StrNoiseGateTooltip", "StrDenoiseStrength", "StrMonitorDefaultDevice",
+        "StrDenoiseFailedStatus", "StrDeviceOfflineSuffix", "StrSavedDeviceFallback",
+        "StrCableOk", "StrNoCable", "StrCableRepairManual", "StrCableRepairPrompt",
+        "StrCableRepairing", "StrCableRepaired", "StrCableRepairRestart",
+        "StrCableRepairFail", "StrCableRepairFailRestart",
+        "StrTroubleshootTitle", "StrTroubleshootDesc", "StrRestartAudioServiceBtn", "StrRepairVbCableBtn",
+        "StrAutoStart", "StrAutoStartBoot", "StrAutoStartPipeline",
         "StrAutoStartNoSource", "StrAutoStartNoMic", "StrClipping", "StrLanguageTheme", "StrMicMuted",
         "StrEchoCancellation", "StrEchoCancellationTooltip", "StrAecStatus", "StrAecBackend",
         "StrAecReferenceDevice", "StrAecAllowAggregate", "StrAecAllowAggregateTooltip",
@@ -70,18 +77,38 @@ public class LocalizationTests
     [Fact]
     public void EveryNewKey_IsNonEmpty_InAllFiveDictionaries()
     {
-        // Feature: settings-and-audio-features, Property 9: Every new key is non-empty in all 5 dictionaries; a key absent from a non-English dict resolves to en-US
+        // Feature: settings-and-audio-features, Property 9: 100% key set equality across all 5 dictionaries,
+        // every key non-empty, all required cable/troubleshoot keys present, and StrNoiseGateTooltip accurate.
         RunSta(() =>
         {
-            foreach (var lang in Languages)
+            var dicts = Languages.ToDictionary(lang => lang, LoadDict, StringComparer.Ordinal);
+            var enKeys = dicts["en-US"].Keys.Cast<string>().ToHashSet(StringComparer.Ordinal);
+            Assert.NotEmpty(enKeys);
+
+            foreach (var key in RequiredKeys)
+                Assert.Contains(key, enKeys);
+
+            foreach (var (lang, dict) in dicts)
             {
-                var dict = LoadDict(lang);
-                foreach (var key in NewKeys)
+                var langKeys = dict.Keys.Cast<string>().ToHashSet(StringComparer.Ordinal);
+                var missingFromLang = enKeys.Except(langKeys).OrderBy(k => k, StringComparer.Ordinal).ToList();
+                var extraInLang = langKeys.Except(enKeys).OrderBy(k => k, StringComparer.Ordinal).ToList();
+                Assert.True(missingFromLang.Count == 0,
+                    $"{lang}.xaml missing keys present in en-US.xaml: {string.Join(", ", missingFromLang)}");
+                Assert.True(extraInLang.Count == 0,
+                    $"{lang}.xaml has extra keys missing from en-US.xaml: {string.Join(", ", extraInLang)}");
+
+                foreach (var key in enKeys)
                 {
-                    Assert.True(dict.Contains(key), $"{lang}.xaml missing key '{key}'");
                     var value = dict[key] as string;
                     Assert.False(string.IsNullOrWhiteSpace(value), $"{lang}.xaml key '{key}' is empty");
                 }
+
+                string tooltip = (string)dict["StrNoiseGateTooltip"];
+                Assert.Contains("DeepFilterNet3", tooltip, StringComparison.Ordinal);
+                Assert.Contains("0%", tooltip, StringComparison.Ordinal);
+                Assert.Contains("75%", tooltip, StringComparison.Ordinal);
+                Assert.Contains("100%", tooltip, StringComparison.Ordinal);
             }
         });
     }

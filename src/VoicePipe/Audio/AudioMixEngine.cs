@@ -4,36 +4,49 @@ namespace VoicePipe.Audio;
 
 /// <summary>
 /// 双路 PCM 混音引擎（Pull 模型）。
-/// 实现 IWaveProvider，由 WaveOutEvent 按需拉取数据，保证输出速率与设备时钟严格同步。
+/// 实现 IWaveProvider，由 WasapiOut 按需拉取数据，保证输出速率与设备时钟严格同步。
 ///
 /// 性能优化：
-/// - 预分配固定缓冲区，Read() 内零堆分配
-/// - 波形分析内联到 Read()，消除额外的 lock + 数组拷贝
+/// - 预分配固定缓冲区，常规 Read() 内零堆分配
+/// - 波形与频谱分析内联到 Read()，消除额外的 lock + 数组拷贝
 /// - 重采样使用缓存的缓冲区
 /// </summary>
 public class AudioMixEngine : IWaveProvider, IDisposable
 {
-    // 100ms 缓冲：WASAPI 共享模式 packet 间隔稳定在 ~10ms，100ms = 10 个 packet 余量绰绰有余。
-    // 比之前 200ms 更紧凑：堆积超过 100ms 时旧数据被覆盖（RingBuffer 推进读指针），
-    // 强制把最大延迟钳在 ~100ms 以内，避免数据在 buffer 里无限堆积导致延迟越来越高。
+    // 慢速跨时钟漂移吸收水位：持续高于 40 ms 超过 4 次消费回调时，每次温和吸收 1 个立体声帧（0.02 ms）
+    // 并做短边界平滑，无感知吸收正向时钟漂移（吸收速率与消费回调周期成反比，10 ms 回调约 2000 ppm）。
+    private const int DriftHighWatermarkSamples = AudioFormat.SampleRate * AudioFormat.Channels * 40 / 1000;
+    private const int DriftConfirmReads = 4;
+    // 应急防堆积上限：仅当严重调度卡顿/冷启动突发导致积压超 80 ms 时，才原子裁剪到最新 30 ms，
+    // 并通知消费者在输出边界执行短交叉淡化，避免生硬咔哒声。
+    internal const int MaxLowLatencyQueueSamples = AudioFormat.SampleRate * AudioFormat.Channels * 80 / 1000;
+    internal const int TargetLowLatencyQueueSamples = AudioFormat.SampleRate * AudioFormat.Channels * 30 / 1000;
+    internal const int DriftSmoothFrames = 6; // ~0.125 ms 极短接缝过渡（仅针对 1 帧慢漂移，避免 128 帧静态 DC 失真）
+    internal const int EmergencyCrossfadeFrames = 128; // ~2.67 ms 应急大裁剪接缝平滑
+
+    // RingBuffer 最小容量按 100 ms 请求（9600 交错样本），内部向上取 2 的幂至 16384 样本（~170.7 ms）。
+    // 配合上方慢速漂移吸收与 80 ms 应急上限，既容忍 WASAPI/蓝牙抖动又防止隐性延迟堆积。
     private readonly RingBuffer _appBuffer = new(AudioFormat.SampleRate * AudioFormat.Channels * 100 / 1000);
     private readonly RingBuffer _micBuffer = new(AudioFormat.SampleRate * AudioFormat.Channels * 100 / 1000);
 
     // ★ 本地监听（把混音送到耳机/默认播放设备）专用的独立缓冲。
     //   完全独立于 VB-Cable 输出路径：Read() 在生成 VB-Cable 数据的同一循环里顺手把监听信号写进这里，
-    //   由独立的 MonitorProvider + WasapiOut（默认设备）拉取。绝不影响 VB-Cable 的 10ms 低延迟。
+    //   由独立的 MonitorProvider + WasapiOut 拉取。绝不影响 VB-Cable 的 10ms 低延迟。
     private readonly RingBuffer _monitorBuffer = new(AudioFormat.SampleRate * AudioFormat.Channels * 100 / 1000);
 
-    // 麦克风降噪：DeepFilterNet3 神经网络实时人声降噪，仅作用于 Mic_Path。
+    // 麦克风降噪与回声消除：WebRTC AEC3 → DeepFilterNet3，仅作用于 Mic_Path。
     // 在 FeedMic 中 Resample 到统一采样率（48000）立体声之后、写入 _micBuffer 之前处理。
-    // 关闭时为纯直通；原生库不可用时自动降级为直通。App_Path 永不经过。(Req 4.4/4.9)
-    private readonly MicrophoneFrameProcessor _micProcessor = new();
+    // 关闭时为纯直通（保留立体声）；原生库不可用时自动安全旁路。App_Path 永不经过。(Req 4.4/4.9)
+    private readonly MicrophoneFrameProcessor _micProcessor;
 
-    // 麦克风静音（会话状态，不持久化）。仅在 Read() 的 mic 项上生效，App_Path 不受影响。(Req 2.6)
-    // volatile：UI/热键线程写入，音频播放线程读取，与现有增益缓存一致的无锁可见性。
+    public AudioMixEngine() : this(new MicrophoneFrameProcessor()) { }
+
+    internal AudioMixEngine(MicrophoneFrameProcessor micProcessor)
+    {
+        _micProcessor = micProcessor ?? throw new ArgumentNullException(nameof(micProcessor));
+    }
+
     private volatile bool _micMuted;
-
-    /// <summary>麦克风静音开关。Mic mute (session state, not persisted; mic path only). (Req 2.6)</summary>
     public bool MicMuted
     {
         get => _micMuted;
@@ -41,95 +54,177 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     }
 
     // ── 本地监听（耳机回放）控制 ──
-    // _monitorEnabled：监听主开关。关闭时 Read() 不向 _monitorBuffer 写入（监听静音）。
-    // _monitorApp / _monitorMic：子开关。两者都关但主开关开 = 监听整个 VoicePipe 输出（App+Mic）。
-    // 全部 volatile：UI 线程写、音频线程读。
     private volatile bool _monitorEnabled;
     private volatile bool _monitorApp;
     private volatile bool _monitorMic;
 
-    /// <summary>本地监听主开关：把混音送到耳机/默认设备。仅影响独立监听缓冲，不碰 VB-Cable 路径。</summary>
+    // 跨时钟微漂移与应急裁剪边界平滑状态
+    private long _micDroppedSamplesTotal;
+    private int _micDriftStreak;
+    private float _lastMicOutL;
+    private float _lastMicOutR;
+
+    private long _monitorDroppedSamplesTotal;
+    private int _monitorDriftStreak;
+    private float _lastMonitorOutL;
+    private float _lastMonitorOutR;
+
+    internal long MicDroppedSamplesTotal => Interlocked.Read(ref _micDroppedSamplesTotal);
+    internal long MonitorDroppedSamplesTotal => Interlocked.Read(ref _monitorDroppedSamplesTotal);
+
+    /// <summary>本地监听主开关：把混音送到耳机/物理播放设备。仅影响独立监听缓冲，不碰 VB-Cable 路径。</summary>
     public bool MonitorEnabled
     {
         get => _monitorEnabled;
         set
         {
             _monitorEnabled = value;
-            if (!value) _monitorBuffer.Clear(); // 关闭时清空，避免残留
+            if (!value) ClearMonitorBuffer();
         }
     }
 
-    /// <summary>子开关：单独监听 App 音频。</summary>
+    /// <summary>原子推进监听 RingBuffer 代次并清空队列，阻止正在进行的 Read() 把旧代次监听 PCM 写回。</summary>
+    internal void ClearMonitorBuffer()
+    {
+        _monitorBuffer.Clear();
+        Volatile.Write(ref _monitorDriftStreak, 0);
+    }
+
+    /// <summary>清空 App 缓冲（例如切到纯麦克风直通时立即截断旧 App 队列残留）。</summary>
+    internal void ClearAppBuffer() => _appBuffer.Clear();
+
+    private volatile bool _appRouteActive = true;
+
+    /// <summary>设置 App 混音路由开关；停用时同时清空 App 与监听缓冲，并在 Read() 交付前屏蔽已在途取出的旧 App 分量。</summary>
+    internal void SetAppRouteActive(bool active)
+    {
+        _appRouteActive = active;
+        if (!active)
+        {
+            _appBuffer.Clear();
+            ClearMonitorBuffer();
+        }
+    }
+
     public bool MonitorApp
     {
         get => _monitorApp;
         set => _monitorApp = value;
     }
 
-    /// <summary>子开关：单独监听麦克风。</summary>
     public bool MonitorMic
     {
         get => _monitorMic;
         set => _monitorMic = value;
     }
 
-    // 监听音量（独立于发往 VB-Cable 的音量）：只作用于监听信号，0~2，感知响度曲线。
-    // 让用户耳机里听得大/小一点，而不影响实际发出去的音量。
     private float _monitorGain = 1.0f;
     private volatile float _monitorGainAmp = 1.0f;
 
-    /// <summary>监听音量（0~2，独立于 VB-Cable 输出音量）。仅影响耳机监听响度。</summary>
     public float MonitorGain
     {
         get => _monitorGain;
         set
         {
-            _monitorGain = value;
-            _monitorGainAmp = MathF.Pow(value, GainExponent);
+            float clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, 2f) : 1.0f;
+            _monitorGain = clamped;
+            _monitorGainAmp = MathF.Pow(clamped, GainExponent);
         }
     }
 
-    /// <summary>供监听输出端（MonitorProvider）拉取监听 PCM 的缓冲。</summary>
     internal RingBuffer MonitorBuffer => _monitorBuffer;
+    internal RingBuffer MicBuffer => _micBuffer;
 
-    // ★ VB-Cable writer 是否在跑。决定监听数据从哪来：
-    //   true  → VB-Cable 的 Read() 在泵动混音引擎，监听从 _monitorBuffer 拉（原逻辑）
-    //   false → 完全停止混音但监听还开着：由监听端 GenerateMonitorStandalone() 自驱动混音引擎
-    //           （消费 app/mic 缓冲 + 跑波形分析 + 直接产出监听 PCM），不经过 _monitorBuffer。
-    //   volatile：UI/管线线程写，监听播放线程读。
+    private static float SanitizeSample(float x) => float.IsFinite(x) ? x : 0f;
+
+    private static void ApplySeamCrossfade(float[] dest, int offset, int readSamples, int maxFadeFrames, float prevL, float prevR)
+    {
+        int fadeFrames = Math.Min(maxFadeFrames, readSamples / AudioFormat.Channels);
+        if (fadeFrames <= 0) return;
+        float safePrevL = SanitizeSample(prevL);
+        float safePrevR = SanitizeSample(prevR);
+        for (int f = 0; f < fadeFrames; f++)
+        {
+            float t = (f + 1f) / (fadeFrames + 1f);
+            int idxL = offset + f * 2;
+            int idxR = idxL + 1;
+            float curL = SanitizeSample(dest[idxL]);
+            float curR = SanitizeSample(dest[idxR]);
+            dest[idxL] = safePrevL * (1f - t) + curL * t;
+            dest[idxR] = safePrevR * (1f - t) + curR * t;
+        }
+    }
+
+    /// <summary>供 MonitorProvider 原子消费监听缓冲，并在发生漂移微调或应急裁剪时执行分级接缝平滑。</summary>
+    internal int ReadMonitorSamples(float[] dest, int offset, int count)
+    {
+        if (dest == null) throw new ArgumentNullException(nameof(dest));
+        if (offset < 0 || count < 0 || offset > dest.Length - count)
+            throw new ArgumentOutOfRangeException(nameof(count), "Monitor read range exceeds destination buffer.");
+        if (count == 0) return 0;
+
+        if (_monitorBuffer.Available > DriftHighWatermarkSamples)
+        {
+            _monitorDriftStreak++;
+            if (_monitorDriftStreak >= DriftConfirmReads)
+            {
+                int dropped = _monitorBuffer.DropOldest(AudioFormat.Channels, AudioFormat.Channels);
+                if (dropped > 0) Interlocked.Add(ref _monitorDroppedSamplesTotal, dropped);
+            }
+        }
+        else
+        {
+            _monitorDriftStreak = 0;
+        }
+        int read = _monitorBuffer.Read(dest, offset, count, out bool hadEmergencyDrop, out bool hadDriftDrop);
+        if (read >= AudioFormat.Channels)
+        {
+            if (hadEmergencyDrop)
+                ApplySeamCrossfade(dest, offset, read, EmergencyCrossfadeFrames, _lastMonitorOutL, _lastMonitorOutR);
+            else if (hadDriftDrop)
+                ApplySeamCrossfade(dest, offset, read, DriftSmoothFrames, _lastMonitorOutL, _lastMonitorOutR);
+        }
+        if (read < count)
+        {
+            // 欠载时 MonitorProvider 会在尾部淡出并清零，下一块衔接起点实际为 0f。
+            _lastMonitorOutL = 0f;
+            _lastMonitorOutR = 0f;
+        }
+        else if (read >= AudioFormat.Channels)
+        {
+            _lastMonitorOutL = SanitizeSample(dest[offset + read - 2]);
+            _lastMonitorOutR = SanitizeSample(dest[offset + read - 1]);
+        }
+        return read;
+    }
+
     private volatile bool _vbCableActive;
-
-    /// <summary>VB-Cable 输出链是否活跃。由 PipelineManager 在 Writer 启停时设置。</summary>
     public bool VbCableActive
     {
         get => _vbCableActive;
         set => _vbCableActive = value;
     }
 
-    /// <summary>RNNoise 降噪启用。仅 Mic_Path。(Req 4.5/4.8)</summary>
+    /// <summary>DeepFilterNet3 麦克风降噪开关。仅 Mic_Path。(Req 4.5/4.8)</summary>
     public bool NoiseGateEnabled
     {
         get => _micProcessor.DenoiseEnabled;
         set => _micProcessor.DenoiseEnabled = value;
     }
 
-    /// <summary>原生降噪后端（DeepFilterNet3）是否正在后台预热初始化。</summary>
     public bool DenoiseInitializing => _micProcessor.DenoiseInitializing;
-
-    /// <summary>原生降噪后端（DeepFilterNet3）是否可用（不可用时降噪开关无效，UI 可据此提示）。</summary>
     public bool DenoiseAvailable => _micProcessor.DenoiseAvailable;
-
-    /// <summary>当前激活的降噪引擎名称（DeepFilterNet3）。</summary>
+    public bool DenoiseHasFailed => _micProcessor.DenoiseHasFailed;
     public string ActiveDenoiserName => _micProcessor.ActiveDenoiserName;
 
-    /// <summary>降噪强度（干湿混合比，0~1）。仅 Mic_Path。</summary>
+    /// <summary>降噪强度（0~1，映射 DeepFilterNet3 原生衰减上限 0~24 dB；0=旁路原声）。仅 Mic_Path。</summary>
     public float DenoiseStrength
     {
         get => _micProcessor.DenoiseWetMix;
         set => _micProcessor.DenoiseWetMix = value;
     }
 
-    /// <summary>消除扬声器声学回声。仅 Mic_Path，处理顺序在 RNNoise 之前。</summary>
+    /// <summary>消除扬声器声学回声。仅 Mic_Path，处理顺序在 DeepFilterNet3 之前。</summary>
     public bool EchoCancellationEnabled
     {
         get => _micProcessor.EchoCancellationEnabled;
@@ -143,72 +238,57 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     internal void SetAecReferenceProvider(IAecReferenceProvider? provider)
         => _micProcessor.ReferenceProvider = provider;
 
-    /// <summary>保留字段以兼容旧设置/UI 绑定；RNNoise 自动工作，不使用阈值。</summary>
+    /// <summary>保留字段以兼容旧设置/UI 绑定；DeepFilterNet3 自动工作，不使用阈值。</summary>
     public float NoiseGateThreshold { get; set; }
 
-    // AppGain / MicGain：感知响度（perceptual loudness）增益曲线。
-    //
-    // 人耳对响度的感知接近对数，纯线性幅度缩放手感很差（拉到 30% 听起来还有大半，
-    // 接近 0 才突然变小，最后一下掉到静音 = 悬崖感）。所以这里采用指数感知曲线：
-    //   实际幅度 = 滑块值 ^ GainExponent
-    // 让“滑块位置 ≈ 听到的响度百分比”，往下拉有线性、按比例变小的手感。
-    //
-    // 锚点保证：
-    //   0%   → 0      （静音）
-    //   100% → ×1.0   （严格等于原音，不增不减）
-    //   50%  → ×0.31  （听起来约一半响）
-    //   150% → ×1.98  （听起来约 1.5 倍响）
-    //
-    // 性能：曲线只在 setter（UI 改动增益时，极低频）里算一次 MathF.Pow 并缓存到
-    // _appGainAmp / _micGainAmp。音频播放线程的 Read() 只读缓存值，仍是单次乘法，零额外开销。
-    // volatile 确保播放线程始终读到 UI 线程写入的最新缓存值，防止 JIT 缓存旧值。
     private const float GainExponent = 1.7f;
+    internal const float MaxMicGain = 3.0f;
 
     private float _appGain = 0.70f;
     private float _micGain = 1.0f;
     private volatile float _appGainAmp = MathF.Pow(0.70f, GainExponent);
-    private volatile float _micGainAmp = 1.0f; // 1.0^1.7 = 1.0
+    private volatile float _micGainAmp = 1.0f;
 
     public float AppGain
     {
         get => _appGain;
         set
         {
-            _appGain = value;
-            _appGainAmp = MathF.Pow(value, GainExponent);
+            float clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, 2f) : 0.70f;
+            _appGain = clamped;
+            _appGainAmp = MathF.Pow(clamped, GainExponent);
         }
     }
+
     public float MicGain
     {
         get => _micGain;
         set
         {
-            _micGain = value;
-            _micGainAmp = MathF.Pow(value, GainExponent);
+            float clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, MaxMicGain) : 1.0f;
+            _micGain = clamped;
+            _micGainAmp = MathF.Pow(clamped, GainExponent);
         }
     }
 
-    // IWaveProvider 输出格式：48000Hz / 2ch / Float32（全管线统一采样率）
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(AudioFormat.SampleRate, AudioFormat.Channels);
 
-    // ★ 预分配缓冲区，避免 Read() 每次调用时堆分配
     private const int MaxSamplesPerRead = 4096;
     private readonly float[] _appTemp = new float[MaxSamplesPerRead];
     private readonly float[] _micTemp = new float[MaxSamplesPerRead];
-    private readonly float[] _monitorTemp = new float[MaxSamplesPerRead]; // 监听信号暂存（写入 _monitorBuffer）
+    private readonly float[] _monitorTemp = new float[MaxSamplesPerRead];
+    private readonly float[] _standaloneAppTemp = new float[MaxSamplesPerRead];
+    private readonly float[] _standaloneMicTemp = new float[MaxSamplesPerRead];
 
-    // ★ 重采样缓存缓冲区（FeedMic 在 WASAPI 回调线程单线程调用，无需加锁）
     private float[]? _resampleStereoCache;
     private float[]? _monoStereoCache;
-    // One persistent resampler per active mic format.  Recreating it per callback
-    // loses interpolation history and produces packet-boundary clicks/drift.
     private StreamingLinearResampler? _micResampler;
     private int _micResamplerSourceRate;
-    // Device position is endpoint-absolute; resampler phase is stream-relative.
     private ulong _micResamplerEpochDevicePosition;
+    private long _micResamplerSourceFramesProcessed;
     private bool _micResamplerHasEpoch;
 
-    // --- 输入端：由 WASAPI 回调线程调用，只往 RingBuffer 里写数据 ---
+    internal ulong LastMicPipelineQpcPosition100Ns { get; private set; }
 
     public void FeedApp(float[] samples) => _appBuffer.Write(samples);
     public void FeedApp(float[] samples, int count) => _appBuffer.Write(samples, 0, count);
@@ -217,103 +297,152 @@ public class AudioMixEngine : IWaveProvider, IDisposable
 
     public void FeedMic(MicrophoneCapturePacket packet)
     {
-        // A real capture epoch must discard resampler/framer/ring history before the
-        // first post-gap sample; timestamp unreliability alone does not imply a gap.
         if (packet.HasDiscontinuity)
         {
             _micResampler?.Reset();
             _micResamplerHasEpoch = false;
+            _micResamplerSourceFramesProcessed = 0;
             _micBuffer.Clear();
         }
-        // A source-format switch is another source epoch; discard stale phase before
-        // taking the first-output position used for timestamp reconstruction.
         if (_micResampler != null && _micResamplerSourceRate != packet.Format.SampleRate)
         {
             _micResampler.Reset();
             _micResampler = null;
+            _micResamplerSourceRate = 0;
             _micResamplerHasEpoch = false;
+            _micResamplerSourceFramesProcessed = 0;
         }
         if (!_micResamplerHasEpoch)
         {
             _micResamplerEpochDevicePosition = packet.DevicePosition;
+            _micResamplerSourceFramesProcessed = 0;
             _micResamplerHasEpoch = true;
         }
         double firstOutputSourcePosition = _micResampler?.NextOutputSourcePosition ?? 0;
+        long packetSourceStart = _micResamplerSourceFramesProcessed;
+        int sourceChannels = Math.Max(1, packet.Format.Channels);
+        int sourceFrames = packet.Count / sourceChannels;
         var (buf, len) = Resample(packet.Samples, packet.Count, packet.Format);
         ulong pipelineDevicePosition = packet.DevicePosition;
         ulong qpc = packet.QpcPosition100Ns;
         if (packet.Format.SampleRate > 0 && packet.Format.SampleRate != AudioFormat.SampleRate)
         {
-            // The stream phase determines the first 48k sample position, rather than
-            // independently rounding every packet's device position.
+            _micResamplerSourceFramesProcessed += sourceFrames;
             double sourcePosition = firstOutputSourcePosition;
             pipelineDevicePosition = (ulong)Math.Max(0, Math.Round(
                 (_micResamplerEpochDevicePosition + sourcePosition) * AudioFormat.SampleRate / packet.Format.SampleRate));
             if (qpc != 0)
             {
-                // packet.DevicePosition is absolute, phase is relative to this stream
-                // epoch. Signed offset retains the bridging sample before packet start.
-                double packetRelativeStart = (long)packet.DevicePosition - (long)_micResamplerEpochDevicePosition;
-                double offsetFrames = sourcePosition - packetRelativeStart;
+                // 重采样相位是累计源帧序号，而 WASAPI QPC 是包相对起点；用累计 _micResamplerSourceFramesProcessed
+                // 计算包内偏移，杜绝部分驱动 DevicePosition 恒为 0 时 QPC 随时间线性发散。
+                double offsetFrames = sourcePosition - packetSourceStart;
                 long qpcOffset = (long)Math.Round(offsetFrames * 10_000_000d / packet.Format.SampleRate);
                 qpc = qpcOffset >= 0 ? qpc + (ulong)qpcOffset : qpc - Math.Min(qpc, (ulong)-qpcOffset);
             }
         }
+        LastMicPipelineQpcPosition100Ns = qpc;
         var processed = _micProcessor.ProcessPacket(buf, len, pipelineDevicePosition, qpc,
             packet.TimestampReliable, packet.HasDiscontinuity);
-        _micBuffer.Write(processed.Samples, 0, processed.Count);
+        WriteMicAtomic(processed.Samples, processed.Count);
     }
 
     public void FeedMic(float[] samples, int count, WaveFormat srcFormat)
     {
-        // ★ Resample 返回缓存数组 + 有效长度，Write 用显式长度避免 ToArray()
         var (buf, len) = Resample(samples, count, srcFormat);
-        // The processor owns packet framing; incomplete 10 ms AEC frames intentionally
-        // produce no output until completed, preventing zero-padded packet-boundary glitches.
         var processed = _micProcessor.ProcessPacket(buf, len);
-        _micBuffer.Write(processed.Samples, 0, processed.Count);
+        WriteMicAtomic(processed.Samples, processed.Count);
     }
 
-    // --- 输出端：由 WaveOutEvent 的播放线程调用，按需拉取混音数据 ---
+    private void WriteMicAtomic(float[] samples, int count)
+    {
+        if (count <= 0) return;
+        int dropped = _micBuffer.WriteAndTrimToLatest(
+            samples, 0, count,
+            MaxLowLatencyQueueSamples,
+            TargetLowLatencyQueueSamples,
+            AudioFormat.Channels);
+        if (dropped > 0)
+            Interlocked.Add(ref _micDroppedSamplesTotal, dropped);
+    }
 
-    /// <summary>
-    /// WaveOutEvent 每次需要数据时调用。count = 需要的字节数。
-    /// 我们从两个 RingBuffer 读取可用数据，混合后填充 buffer。
-    /// 数据不足时补零（静音），保证永远返回 count 字节，不会卡顿。
-    /// </summary>
+    private int ReadMicWithDriftControl(float[] dest, int samplesNeeded)
+    {
+        if (_micBuffer.Available > DriftHighWatermarkSamples)
+        {
+            _micDriftStreak++;
+            if (_micDriftStreak >= DriftConfirmReads)
+            {
+                int dropped = _micBuffer.DropOldest(AudioFormat.Channels, AudioFormat.Channels);
+                if (dropped > 0) Interlocked.Add(ref _micDroppedSamplesTotal, dropped);
+            }
+        }
+        else
+        {
+            _micDriftStreak = 0;
+        }
+
+        int read = _micBuffer.Read(dest, 0, samplesNeeded, out bool hadEmergencyDrop, out bool hadDriftDrop);
+        if (read >= AudioFormat.Channels)
+        {
+            if (hadEmergencyDrop)
+                ApplySeamCrossfade(dest, 0, read, EmergencyCrossfadeFrames, _lastMicOutL, _lastMicOutR);
+            else if (hadDriftDrop)
+                ApplySeamCrossfade(dest, 0, read, DriftSmoothFrames, _lastMicOutL, _lastMicOutR);
+        }
+
+        if (samplesNeeded >= AudioFormat.Channels)
+        {
+            _lastMicOutL = SanitizeSample(dest[samplesNeeded - 2]);
+            _lastMicOutR = SanitizeSample(dest[samplesNeeded - 1]);
+        }
+        return read;
+    }
+
     public int Read(byte[] buffer, int offset, int count)
     {
-        int samplesNeeded = count / 4; // float32 = 4 bytes per sample
+        if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+        // 防整数溢出范围校验（offset > buffer.Length - count）。
+        if (offset < 0 || count < 0 || offset > buffer.Length - count)
+            throw new ArgumentOutOfRangeException(nameof(count), "Read range exceeds destination buffer.");
+        // 对齐到完整 float32 立体声帧（8 字节/帧）；尾随不足一帧的字节清零。
+        int alignedBytes = count & ~7;
+        int samplesNeeded = alignedBytes / 4;
+        if (samplesNeeded == 0)
+        {
+            if (count > 0) Array.Clear(buffer, offset, count);
+            return count;
+        }
 
-        // ★ 使用预分配缓冲区，先清零；异常大的请求用临时分配
         var appBuf = samplesNeeded <= MaxSamplesPerRead ? _appTemp : new float[samplesNeeded];
         var micBuf = samplesNeeded <= MaxSamplesPerRead ? _micTemp : new float[samplesNeeded];
         Array.Clear(appBuf, 0, samplesNeeded);
         Array.Clear(micBuf, 0, samplesNeeded);
 
-        // App：读可用数据到预分配缓冲区
-        _appBuffer.Read(appBuf, 0, samplesNeeded);
+        // 在读取 App/Mic 之前统一采样三路代次，防止读取后遭遇 ResetMicProcessing/ClearMonitorBuffer 时旧麦穿透写入新监听缓冲。
+        int appEpoch = _appBuffer.Epoch;
+        int micEpoch = _micBuffer.Epoch;
+        int monEpoch = _monitorBuffer.Epoch;
+        if (_appRouteActive)
+            _appBuffer.Read(appBuf, 0, samplesNeeded);
+        ReadMicWithDriftControl(micBuf, samplesNeeded);
 
-        // Mic：读可用数据到预分配缓冲区
-        _micBuffer.Read(micBuf, 0, samplesNeeded);
-
-        // 混音 + 软限幅 + 内联波形分析 → 写入输出 buffer
-        // 感知响度曲线：用 setter 里预算好的缓存幅度值，循环内仍是单次乘法
         float appGain = _appGainAmp;
         float micGain = _micGainAmp;
 
-        // ── 本地监听信号计算参数（在 VB-Cable 主循环里顺手生成，不额外遍历）──
-        // 监听主开关开时：两个子开关都关 = 监听整个输出（App+Mic）；否则按子开关选择。
         bool monitorOn = _monitorEnabled;
         bool monApp, monMic;
         if (!monitorOn) { monApp = false; monMic = false; }
-        else if (!_monitorApp && !_monitorMic) { monApp = true; monMic = true; } // 都关 = 监听整个 VoicePipe 输出
+        else if (!_monitorApp && !_monitorMic) { monApp = true; monMic = true; }
         else { monApp = _monitorApp; monMic = _monitorMic; }
-        var monBuf = _monitorTemp;
-        bool writeMonitor = monitorOn && samplesNeeded <= MaxSamplesPerRead;
-        float monGain = _monitorGainAmp; // 监听独立音量
+        float[]? monBuf = monitorOn
+            ? (samplesNeeded <= MaxSamplesPerRead ? _monitorTemp : new float[samplesNeeded])
+            : null;
+        float monGain = _monitorGainAmp;
 
-        // ★ fixed 提到循环外，只 pin 一次（之前每个样本 pin 一次，代价很高）
+        // 交付前复核 App 与 Mic 代次：若读取后、混音前刚触发 StopAppOnly / ResetMicProcessing，立即屏蔽已取入的旧分量。
+        bool appStillValid = _appRouteActive && _appBuffer.Epoch == appEpoch;
+        bool micStillValid = _micBuffer.Epoch == micEpoch;
+
         unsafe
         {
             fixed (byte* ptr = &buffer[offset])
@@ -321,57 +450,61 @@ public class AudioMixEngine : IWaveProvider, IDisposable
                 float* fptr = (float*)ptr;
                 for (int i = 0; i < samplesNeeded; i++)
                 {
-                    float appComp = appBuf[i] * appGain;
-                    float micComp = _micMuted ? 0f : micBuf[i] * micGain;
+                    float appRaw = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
+                    float micRaw = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
+                    float appComp = appRaw * appGain;
+                    float micComp = _micMuted ? 0f : micRaw * micGain;
 
-                    // VB-Cable 输出：App + Mic（与原逻辑完全一致，未改动）
                     float mixed = SoftLimit(appComp + micComp);
                     fptr[i] = mixed;
 
-                    // ★ 内联波形分析 — 不再调用 WaveformAnalyzer.Push()，消除锁 + 数组分配
                     WaveformAnalyzer.InlineSample(mixed);
-                    SpectrumAnalyzer.InlineSample(mixed); // ★ 频谱：写入环形缓冲（零分配 O(1)）
+                    SpectrumAnalyzer.InlineSample(mixed);
 
-                    // 本地监听信号：按子开关选择 App/Mic 分量（独立于 VB-Cable 输出），再乘监听独立音量
-                    if (writeMonitor)
+                    if (monBuf != null)
                         monBuf[i] = SoftLimit(((monApp ? appComp : 0f) + (monMic ? micComp : 0f)) * monGain);
                 }
             }
         }
+        if (alignedBytes < count)
+            Array.Clear(buffer, offset + alignedBytes, count - alignedBytes);
 
-        // 把监听信号写入独立缓冲，供 MonitorProvider 拉取（不影响上面的 VB-Cable 输出）
-        if (writeMonitor)
-            _monitorBuffer.Write(monBuf, 0, samplesNeeded);
+        if (monBuf != null && _monitorEnabled)
+        {
+            int dropped = _monitorBuffer.WriteAndTrimIfEpoch(
+                monEpoch,
+                monBuf, 0, samplesNeeded,
+                MaxLowLatencyQueueSamples,
+                TargetLowLatencyQueueSamples,
+                AudioFormat.Channels);
+            if (dropped > 0)
+                Interlocked.Add(ref _monitorDroppedSamplesTotal, dropped);
+        }
 
-        return count; // 永远返回请求的字节数，保证输出流连续
+        return count;
     }
 
-    /// <summary>
-    /// ★ 独立监听泵（方案 A）：当 VB-Cable writer 不在跑、但监听还开着时，
-    /// 由 MonitorOutput 的 WasapiOut 直接调用本方法驱动混音引擎，把混音结果写进 outBuf（监听设备）。
-    ///
-    /// 与 Read() 的关系：Read() 是给 VB-Cable 的（产 CABLE 输出 + 顺手填监听缓冲）；
-    /// 本方法是给监听的（VB-Cable 停了之后接管泵动）。两者不会同时跑：
-    ///   - VbCableActive=true  时监听走 _monitorBuffer（Read 填的），本方法不被调用
-    ///   - VbCableActive=false 时 Read 没人调，改由本方法消费 app/mic 缓冲 + 跑波形分析 + 产监听 PCM
-    /// 这样停止混音后，监听/波形/麦克风直通仍然活着（前提是 MicCapturer/loopback 还在喂数据）。
-    ///
-    /// outBuf：监听设备的 float32 交错缓冲；samplesNeeded：需要的样本数。
-    /// </summary>
     public void GenerateMonitorStandalone(float[] outBuf, int samplesNeeded)
     {
-        var appBuf = samplesNeeded <= MaxSamplesPerRead ? _appTemp : new float[samplesNeeded];
-        var micBuf = samplesNeeded <= MaxSamplesPerRead ? _micTemp : new float[samplesNeeded];
+        if (outBuf == null) throw new ArgumentNullException(nameof(outBuf));
+        if (samplesNeeded < 0 || samplesNeeded > outBuf.Length)
+            throw new ArgumentOutOfRangeException(nameof(samplesNeeded), "Standalone monitor sample count exceeds destination buffer.");
+        if (samplesNeeded == 0) return;
+
+        var appBuf = samplesNeeded <= MaxSamplesPerRead ? _standaloneAppTemp : new float[samplesNeeded];
+        var micBuf = samplesNeeded <= MaxSamplesPerRead ? _standaloneMicTemp : new float[samplesNeeded];
         Array.Clear(appBuf, 0, samplesNeeded);
         Array.Clear(micBuf, 0, samplesNeeded);
 
-        _appBuffer.Read(appBuf, 0, samplesNeeded);
-        _micBuffer.Read(micBuf, 0, samplesNeeded);
+        int appEpoch = _appBuffer.Epoch;
+        int micEpoch = _micBuffer.Epoch;
+        if (_appRouteActive)
+            _appBuffer.Read(appBuf, 0, samplesNeeded);
+        ReadMicWithDriftControl(micBuf, samplesNeeded);
 
         float appGain = _appGainAmp;
         float micGain = _micGainAmp;
 
-        // 监听选择：与 Read() 内的逻辑一致（主开关开 + 两子开关都关 = 整个输出）
         bool monitorOn = _monitorEnabled;
         bool monApp, monMic;
         if (!monitorOn) { monApp = false; monMic = false; }
@@ -379,35 +512,32 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         else { monApp = _monitorApp; monMic = _monitorMic; }
         float monGain = _monitorGainAmp;
 
+        bool appStillValid = _appRouteActive && _appBuffer.Epoch == appEpoch;
+        bool micStillValid = _micBuffer.Epoch == micEpoch;
+
         for (int i = 0; i < samplesNeeded; i++)
         {
-            float appComp = appBuf[i] * appGain;
-            float micComp = _micMuted ? 0f : micBuf[i] * micGain;
+            float appRaw = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
+            float micRaw = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
+            float appComp = appRaw * appGain;
+            float micComp = _micMuted ? 0f : micRaw * micGain;
 
-            // 波形/频谱：用整个混音(App+Mic)喂，停止混音后波形仍随麦克风/直通动
             float mixed = SoftLimit(appComp + micComp);
             WaveformAnalyzer.InlineSample(mixed);
             SpectrumAnalyzer.InlineSample(mixed);
 
-            // 监听输出：按子开关选择，乘监听音量
             outBuf[i] = monitorOn
                 ? SoftLimit(((monApp ? appComp : 0f) + (monMic ? micComp : 0f)) * monGain)
                 : 0f;
         }
     }
 
-    // --- 信号处理 ---
-
-    // 软限幅：低于阈值完全透传（保留冲击感），超过阈值用 tanh 曲线压缩。
-    // 阈值 0.85（-1.4 dBFS），knee=0.15 控制曲线柔软度。
-    // 数学保证：输出严格 ≤ ±1.0，即使输入达到 ±3.0 或更大。
-    //   output = sign * (thr + (1-thr) * tanh(excess / knee))
-    //   极限：excess→∞ 时 tanh→1，output → sign * (thr + 1-thr) = sign * 1.0
     private const float LimiterThreshold = 0.85f;
     private const float LimiterKnee = 0.15f;
 
     private static float SoftLimit(float x)
     {
+        if (!float.IsFinite(x)) return 0f;
         float abs = MathF.Abs(x);
         if (abs <= LimiterThreshold) return x;
         float sign = x > 0 ? 1f : -1f;
@@ -415,16 +545,12 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         return sign * (LimiterThreshold + (1f - LimiterThreshold) * MathF.Tanh(excess / LimiterKnee));
     }
 
-    /// <summary>
-    /// 重采样并返回 (缓存数组, 有效样本数)，调用方用显式长度写 RingBuffer，避免 ToArray()。
-    /// </summary>
     private (float[] buf, int len) Resample(float[] input, int inputLen, WaveFormat srcFmt)
     {
         int channels = srcFmt.Channels;
         float[] workBuf = input;
         int workLen = inputLen;
 
-        // 多声道 → 立体声下混
         if (channels > 2)
         {
             int frames = inputLen / channels;
@@ -438,23 +564,21 @@ public class AudioMixEngine : IWaveProvider, IDisposable
                 for (int c = 0; c < channels; c++)
                     sum += input[f * channels + c];
                 float avg = sum / channels;
-                _resampleStereoCache[f * 2]     = avg;
+                _resampleStereoCache[f * 2] = avg;
                 _resampleStereoCache[f * 2 + 1] = avg;
             }
-            workBuf = _resampleStereoCache; // ★ 直接用缓存，不再 ToArray()
+            workBuf = _resampleStereoCache;
             workLen = stereoLen;
             channels = 2;
         }
-        // 单声道 → 立体声
         else if (channels == 1)
         {
             int stereoLen = inputLen * 2;
-            // ★ 缓存单声道→立体声缓冲区
             if (_monoStereoCache == null || _monoStereoCache.Length < stereoLen)
                 _monoStereoCache = new float[stereoLen];
             for (int i = 0; i < inputLen; i++)
             {
-                _monoStereoCache[i * 2]     = input[i];
+                _monoStereoCache[i * 2] = input[i];
                 _monoStereoCache[i * 2 + 1] = input[i];
             }
             workBuf = _monoStereoCache;
@@ -464,15 +588,22 @@ public class AudioMixEngine : IWaveProvider, IDisposable
 
         if (srcFmt.SampleRate != AudioFormat.SampleRate)
         {
-            // Work buffers are always stereo by this point. Keep source phase/history
-            // across WASAPI packets; source format changes begin a real new epoch.
             if (_micResampler == null || _micResamplerSourceRate != srcFmt.SampleRate)
             {
                 _micResampler = new StreamingLinearResampler(srcFmt.SampleRate, AudioFormat.SampleRate, channels);
                 _micResamplerSourceRate = srcFmt.SampleRate;
+                _micResamplerSourceFramesProcessed = 0;
             }
             int outputLen = _micResampler.Process(workBuf, workLen);
             return (_micResampler.OutputBuffer, outputLen);
+        }
+
+        if (_micResampler != null)
+        {
+            _micResampler.Reset();
+            _micResampler = null;
+            _micResamplerSourceRate = 0;
+            _micResamplerSourceFramesProcessed = 0;
         }
 
         return (workBuf, workLen);
@@ -482,22 +613,42 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     {
         _appBuffer.Clear();
         _micBuffer.Clear();
-        _monitorBuffer.Clear(); // ★ 清监听缓冲，切换/重启时避免残留
+        ClearMonitorBuffer();
         _micResampler?.Reset();
         _micResamplerHasEpoch = false;
-        _micProcessor.Reset(); // 清 AEC/RNNoise 跨帧状态，避免切麦残留
-    }
-
-    /// <summary>仅重置麦克风处理状态；切麦时即使复用 Writer 也必须调用。</summary>
-    public void ResetMicProcessing()
-    {
-        _micBuffer.Clear();
-        _micResampler?.Reset();
-        _micResamplerHasEpoch = false;
+        _micResamplerSourceFramesProcessed = 0;
+        Volatile.Write(ref _micDriftStreak, 0);
+        _lastMicOutL = _lastMicOutR = 0f;
+        _lastMonitorOutL = _lastMonitorOutR = 0f;
         _micProcessor.Reset();
     }
 
-    /// <summary>释放降噪器持有的 RNNoise 原生状态（rnnoise_destroy）。应用退出时由管线调用。(B1)</summary>
+    /// <summary>仅清空各路环形缓冲与接缝平滑状态；复用同一活跃麦克风重建 Writer 时调用，保留已收敛的 AEC3 与预热好的降噪器状态。</summary>
+    public void ResetBuffersPreserveMicProcessing()
+    {
+        _appBuffer.Clear();
+        _micBuffer.Clear();
+        ClearMonitorBuffer();
+        Volatile.Write(ref _micDriftStreak, 0);
+        _lastMicOutL = _lastMicOutR = 0f;
+        _lastMonitorOutL = _lastMonitorOutR = 0f;
+    }
+
+    /// <summary>仅重置麦克风处理状态；切麦时即使复用 Writer 也必须调用，并清理旧麦已生成的监听缓冲。</summary>
+    public void ResetMicProcessing()
+    {
+        _micBuffer.Clear();
+        ClearMonitorBuffer();
+        _micResampler?.Reset();
+        _micResamplerHasEpoch = false;
+        _micResamplerSourceFramesProcessed = 0;
+        Volatile.Write(ref _micDriftStreak, 0);
+        _lastMicOutL = _lastMicOutR = 0f;
+        _lastMonitorOutL = _lastMonitorOutR = 0f;
+        _micProcessor.Reset();
+    }
+
+    /// <summary>释放麦克风处理链持有的原生状态（WebRTC AEC3 / DeepFilterNet3）。应用退出时由管线调用。</summary>
     public void Dispose()
     {
         _micProcessor.Dispose();

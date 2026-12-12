@@ -5,13 +5,33 @@
 ; ══════════════════════════════════════════════════════════════════
 
 #define AppName      "VoicePipe"
-#define AppVersion   "1.2.56"
+#define AppVersion   "1.2.57"
 #define AppPublisher "Yamada Ryo"
 #define AppExeName   "VoicePipe.exe"
 #define AppId        "{{B4F2A3C1-E71D-4B8A-9D5F-A1C23E45F678}"
 
-; 发布目录（相对于本 .iss 文件）
+; 发布目录（锚定到本 .iss 所在源码目录）
 #define PublishDir "src\VoicePipe\bin\Release\net8.0-windows10.0.19041.0\win-x64\publish"
+#define PublishAbs SourcePath + "\" + PublishDir
+
+; 编译前硬校验：使用固定报错文本与精确数值版本匹配，阻断旧发布产物、残余 rnnoise.dll 或缺失资产
+#if !FileExists(PublishAbs + "\" + AppExeName) || !FileExists(PublishAbs + "\VoicePipe.dll") || !FileExists(PublishAbs + "\VoicePipe.deps.json") || !FileExists(PublishAbs + "\VoicePipe.runtimeconfig.json")
+  #error "PublishDir is missing published VoicePipe binaries or runtime metadata. Clean and run dotnet publish first."
+#endif
+#if !FileExists(PublishAbs + "\deepfilter.dll") || !FileExists(PublishAbs + "\DeepFilterNet3_onnx.tar.gz") || !FileExists(PublishAbs + "\vcruntime140.dll") || !FileExists(PublishAbs + "\speexdsp.dll")
+  #error "PublishDir is missing required DeepFilterNet3 or SpeexDSP native assets."
+#endif
+#if !FileExists(PublishAbs + "\DEEPFILTERNET_NOTICE.txt") || !FileExists(PublishAbs + "\webrtc-apm.dll")
+  #error "PublishDir is missing required DEEPFILTERNET_NOTICE.txt or WebRTC APM native library."
+#endif
+#if FileExists(PublishAbs + "\rnnoise.dll")
+  #error "Stale rnnoise.dll detected in PublishDir. Clean PublishDir and republish before building installer."
+#endif
+#define PublishedExeVersion GetVersionNumbersString(PublishAbs + "\" + AppExeName)
+#define PublishedDllVersion GetVersionNumbersString(PublishAbs + "\VoicePipe.dll")
+#if PublishedExeVersion != AppVersion + ".0" || PublishedDllVersion != AppVersion + ".0"
+  #error "Published VoicePipe.exe / VoicePipe.dll exact version does not match AppVersion. Clean and republish first."
+#endif
 
 [Setup]
 AppId={#AppId}
@@ -34,9 +54,8 @@ SetupIconFile=src\VoicePipe\assets\voicepipe.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 
-; 安装 VB-Cable 驱动需要管理员权限
+; 安装 VB-Cable 驱动需要管理员权限（禁止切回非管理员模式，避免驱动与权限配置冲突）
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
 
 ; 应用最低平台；进程回环能力以实际 API 调用结果为准。
 MinVersion=10.0.19041
@@ -62,7 +81,7 @@ Name: "startuprun";  Description: "开机自动启动 VoicePipe";  GroupDescript
 
 [Files]
 ; ── 主程序 + 所有依赖（Self-Contained，包含 .NET 运行时，无需用户单独安装）──
-Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "logs\*"
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "logs\*,rnnoise.dll"
 
 ; ── VB-Cable 完整驱动包（必须包含全部文件，否则安装器找不到 .inf 驱动文件）──
 ; 安装完成后自动从临时目录删除
@@ -79,8 +98,10 @@ Name: "{group}\{#AppName}";         Filename: "{app}\{#AppExeName}"
 Name: "{group}\卸载 {#AppName}";    Filename: "{uninstallexe}"
 ; 桌面（可选）- 使用 userdesktop 避免 admin 权限下 Public Desktop 问题
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
-; 开机自启（可选）- 使用 commonstartup 与 admin 权限兼容
-Name: "{commonstartup}\{#AppName}";  Filename: "{app}\{#AppExeName}"; Tasks: startuprun
+
+[Registry]
+; 开机自启（可选）- 与应用内 AutoStartService 一致写入 HKCU Run 并携带 --boot 参数
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExeName}"" --boot"; Flags: uninsdeletevalue; Tasks: startuprun
 
 [Run]
 ; 安装 VB-Cable 驱动（如果尚未安装）
@@ -100,14 +121,18 @@ Filename: "{app}\{#AppExeName}"; \
 ; （其他软件可能也在使用，如需卸载请在控制面板手动操作）
 
 [InstallDelete]
-; 覆盖升级时清理旧版本（<=1.2.55）遗留的 RNNoise 原生库
+; 覆盖升级时清理旧版本（<=1.2.55）遗留的 RNNoise 原生库，以及旧版安装包遗留的 commonstartup 快捷方式
 Type: files; Name: "{app}\rnnoise.dll"
+Type: files; Name: "{commonstartup}\{#AppName}.lnk"
 
 [UninstallDelete]
 ; 卸载 VoicePipe 时清理常驻的 VB-Cable 卸载器目录
 Type: filesandordirs; Name: "{app}\vbcable"
 
 [Code]
+var
+  VBCableWasInstalledBeforeSetup: Boolean;
+
 { ── 检测某类音频端点是否存在「真实激活」的 VB-Cable 端点 ──
   解析 MMDevices 注册表：枚举 SubPath 下各端点 GUID 子键，
   仅当 DeviceState=1（DEVICE_STATE_ACTIVE，激活）且其 Properties 下
@@ -165,6 +190,13 @@ begin
             EndpointExists(Base + '\Capture', 'CABLE Output');
 end;
 
+{ ── 安装前记录 VB-Cable 状态，仅在本次实际安装了驱动且非静默模式下提示重启 ── }
+function InitializeSetup(): Boolean;
+begin
+  VBCableWasInstalledBeforeSetup := IsVBCableInstalled();
+  Result := True;
+end;
+
 { ── 安装完成后显示提示并写入配置 ── }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -189,7 +221,7 @@ begin
     AppConfigDir := ExpandConstant('{localappdata}\VoicePipe');
     if not DirExists(AppConfigDir) then
     begin
-      CreateDir(AppConfigDir);
+      ForceDirectories(AppConfigDir);
     end;
 
     AppConfigFile := AppConfigDir + '\appsettings.json';
@@ -201,8 +233,8 @@ begin
       SaveStringToFile(AppConfigFile, JsonContent, False);
     end;
 
-    { 如果 VB-Cable 已成功安装，提示用户重启计算机 }
-    if IsVBCableInstalled() then
+    { 仅当本次安装实际新装了 VB-Cable 且非静默安装时，提示用户重启计算机 }
+    if (not VBCableWasInstalledBeforeSetup) and IsVBCableInstalled() and (not WizardSilent()) then
     begin
       MsgBox(
         'VB-Audio Virtual Cable driver installed.' + #13#10 +
@@ -215,12 +247,10 @@ begin
 end;
 
 { ── 卸载阶段：可选同时卸载 VB-Audio Virtual Cable ──
-  在 usUninstall 阶段执行。仅当常驻卸载器存在且 VB-Cable 真实可用
-  （复用 IsVBCableInstalled 的真实端点检测）时才询问，避免对残留状态做无意义卸载。
+  在 usUninstall 阶段执行。仅当非静默卸载、常驻卸载器存在且 VB-Cable 真实可用
+  （复用 IsVBCableInstalled 的真实端点检测）时才询问，避免对残留状态做无意义卸载或挂死静默卸载。
   确认框使用 MB_DEFBUTTON2 使默认高亮「否」：用户直接回车也不会误卸 VB-Cable（保留为推荐项）。
-  选「是」时调用常驻的 VBCABLE_Setup_x64.exe 静默卸载（-u 卸载，-h 隐藏/静默）。
-  注：-u -h 静默参数需在目标机验证；若无效，可退化为不带参数启动卸载器让用户在其窗口内确认。
-  卸载程序整体为 PrivilegesRequired=admin，Exec 继承管理员权限可写驱动。 }
+  选「是」时调用常驻的 VBCABLE_Setup_x64.exe 静默卸载（-u 卸载，-h 隐藏/静默），并核验返回码。 }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   SetupExe: string;
@@ -228,6 +258,9 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    if UninstallSilent() then
+      Exit;
+
     SetupExe := ExpandConstant('{app}\vbcable\VBCABLE_Setup_x64.exe');
 
     if FileExists(SetupExe) and IsVBCableInstalled() then
@@ -239,12 +272,22 @@ begin
            '· 选择"是"将卸载 VB-Cable，需要管理员权限，完成后建议重启计算机。',
            mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        { 静默卸载（-u 卸载，-h 隐藏/静默） }
-        Exec(SetupExe, '-u -h', '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
-        MsgBox(
-          'VB-Audio Virtual Cable 卸载已执行。' + #13#10 +
-          '请重启计算机以完成驱动移除。',
-          mbInformation, MB_OK);
+        { 静默卸载（-u 卸载，-h 隐藏/静默），检查执行结果与退出码 }
+        ResultCode := -1;
+        if Exec(SetupExe, '-u -h', '', SW_SHOW, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+        begin
+          MsgBox(
+            'VB-Audio Virtual Cable 卸载已执行。' + #13#10 +
+            '请重启计算机以完成驱动移除。',
+            mbInformation, MB_OK);
+        end
+        else
+        begin
+          MsgBox(
+            'VB-Audio Virtual Cable 卸载未能正常完成（退出码: ' + IntToStr(ResultCode) + '）。' + #13#10 +
+            '如需移除，请在设备管理器或控制面板中手动卸载。',
+            mbError, MB_OK);
+        end;
       end;
     end;
   end;

@@ -1,5 +1,8 @@
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace VoicePipe.Core;
 
@@ -17,11 +20,13 @@ public class AppSettings
     public bool   IsDarkTheme        { get; set; } = true;
 
     // ── new ──
+    internal const int CurrentDenoiseEngineVersion = 2;
+
     public bool   AutoStartBoot      { get; set; } = false; // Req 5 (registry Run entry mirror)
     public bool   NoiseGateEnabled   { get; set; } = false; // Req 4.5/4.8 default OFF
     public float  NoiseGateThreshold { get; set; } = 0.02f; // Req 4.7 linear amplitude (~ -34 dBFS)
-    public float  DenoiseStrength      { get; set; } = 1.0f;  // DeepFilterNet3 降噪干湿混合比 0~1（1=最彻底去噪，0=纯原声）
-    public int    DenoiseEngineVersion { get; set; } = 0;     // 0=旧版默认(0.85)待迁移，1=已迁移至 DeepFilterNet3(1.0)
+    public float  DenoiseStrength      { get; set; } = 0.75f; // DeepFilterNet3 原生衰减上限强度 0~1（映射 0~24 dB，默认 0.75 ≈ 18 dB 兼顾防吞字与压噪）
+    public int    DenoiseEngineVersion { get; set; } = 0;     // 反序列化缺失字段时落为 0 以便识别旧配置；新建/加载后规范化为 CurrentDenoiseEngineVersion (2)
     public bool   EchoCancellationEnabled { get; set; } = false; // 自动捕获真实播放端点，仅对选中麦克风做 AEC
     public string AecReferenceDeviceId { get; set; } = ""; // 空=系统默认播放端点
     public bool   AllowAggregateAecReference { get; set; } = false; // 聚合系统参考会包含无关播放，仅显式选择时启用
@@ -71,6 +76,25 @@ public class AppSettings
     public string ProxySocksAddr { get; set; } = "";  // 如 127.0.0.1:1080
     public string ProxyUrlPrefix { get; set; } = "";  // 如 https://ghproxy.com
 
+    internal static readonly string[] SupportedLanguages = { "zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR" };
+    private static readonly Dictionary<string, string> CanonicalLanguages = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["zh-CN"] = "zh-CN",
+        ["zh-TW"] = "zh-TW",
+        ["en-US"] = "en-US",
+        ["ja-JP"] = "ja-JP",
+        ["ko-KR"] = "ko-KR",
+    };
+    private static readonly HashSet<string> SupportedProxyModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "none", "http", "socks5", "urlprefix"
+    };
+    private static readonly object _saveLock = new();
+    private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
+
+    [JsonIgnore]
+    internal string? StoragePath { get; init; }
+
     private static string GetFilePath()
     {
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoicePipe");
@@ -83,14 +107,14 @@ public class AppSettings
 
     private static readonly string FilePath = GetFilePath();
 
-    // ★ 共享单例：ViewModel 和 MainWindow 必须用同一个实例，
+    // ★ 共享单例（线程安全 Lazy）：ViewModel 和 MainWindow 必须用同一个实例，
     // 否则各自 Load 出独立实例后分别 Save 会互相覆盖字段（如改语言丢增益，改增益丢语言）。
-    private static AppSettings? _current;
-    public static AppSettings Current => _current ??= Load();
+    private static readonly Lazy<AppSettings> _current = new(Load, LazyThreadSafetyMode.ExecutionAndPublication);
+    public static AppSettings Current => _current.Value;
 
     public static AppSettings Load() => Load(FilePath);
 
-    public void Save() => Save(FilePath);
+    public void Save() => Save(StoragePath ?? FilePath);
 
     private static string BackupPath(string path) => path + ".bak";
 
@@ -100,33 +124,35 @@ public class AppSettings
     /// </summary>
     internal static AppSettings Load(string path)
     {
-        if (TryLoad(path, out var settings)) return settings;
-
-        string backup = BackupPath(path);
-        if (TryLoad(backup, out settings))
+        lock (_saveLock)
         {
-            Serilog.Log.Warning("Settings file {Path} was invalid; recovered from backup {Backup}", path, backup);
-            return settings;
-        }
+            if (TryLoad(path, out var settings)) return settings;
 
-        return new();
+            string backup = BackupPath(path);
+            if (TryLoad(backup, out settings))
+            {
+                Serilog.Log.Warning("Settings file {Path} was invalid; recovered from backup {Backup}", path, backup);
+                return settings;
+            }
+
+            return new AppSettings { DenoiseEngineVersion = CurrentDenoiseEngineVersion };
+        }
     }
 
     private static bool TryLoad(string path, out AppSettings settings)
     {
-        settings = new();
+        settings = new AppSettings { DenoiseEngineVersion = CurrentDenoiseEngineVersion };
         try
         {
             if (!File.Exists(path)) return false;
-            settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new();
-            if (settings.DenoiseEngineVersion < 1)
-            {
-                // 从 1.2.55 及更早版本升级时，将旧 RNNoise 默认强度 0.85 自动迁移到 DeepFilterNet3 的 1.0；
-                // 若用户曾主动调为其他自定义数值，则保留用户的设置。
-                if (MathF.Abs(settings.DenoiseStrength - 0.85f) < 0.001f)
-                    settings.DenoiseStrength = 1.0f;
-                settings.DenoiseEngineVersion = 1;
-            }
+            string json = File.ReadAllText(path);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return false;
+            var deserialized = JsonSerializer.Deserialize<AppSettings>(json);
+            if (deserialized == null) return false;
+            settings = deserialized;
+            NormalizeAndMigrate(settings);
             return true;
         }
         catch (Exception ex)
@@ -136,31 +162,91 @@ public class AppSettings
         }
     }
 
+    // 与 TryLoad 共享同一合法性判据（字段类型错误或损坏均不得覆写最后一个好 .bak）。
+    private static bool IsValidSettingsObjectFile(string path) => TryLoad(path, out _);
+
+    private static void NormalizeAndMigrate(AppSettings settings)
+    {
+        settings.LastAppProcessName ??= "";
+        settings.LastMicDeviceId ??= "";
+        settings.AecReferenceDeviceId ??= "";
+        settings.MonitorDeviceId ??= "";
+        settings.ProxyHttpAddr ??= "";
+        settings.ProxySocksAddr ??= "";
+        settings.ProxyUrlPrefix ??= "";
+
+        settings.Language = !string.IsNullOrWhiteSpace(settings.Language) &&
+                            CanonicalLanguages.TryGetValue(settings.Language.Trim(), out string? canonicalLang)
+            ? canonicalLang
+            : "zh-CN";
+
+        settings.ProxyMode = !string.IsNullOrWhiteSpace(settings.ProxyMode) &&
+                             SupportedProxyModes.Contains(settings.ProxyMode.Trim())
+            ? settings.ProxyMode.Trim().ToLowerInvariant()
+            : "none";
+
+        settings.NoiseGateThreshold = float.IsFinite(settings.NoiseGateThreshold) && settings.NoiseGateThreshold >= 0f
+            ? settings.NoiseGateThreshold
+            : 0.02f;
+        settings.DenoiseStrength = float.IsFinite(settings.DenoiseStrength)
+            ? Math.Clamp(settings.DenoiseStrength, 0f, 1f)
+            : 0.75f;
+        settings.AppGain = float.IsFinite(settings.AppGain) && settings.AppGain >= 0f ? settings.AppGain : 0.70f;
+        settings.MicGain = float.IsFinite(settings.MicGain) && settings.MicGain >= 0f ? settings.MicGain : 1.0f;
+        settings.MonitorGain = float.IsFinite(settings.MonitorGain) && settings.MonitorGain >= 0f ? settings.MonitorGain : 1.0f;
+
+        // 按源引擎版本精确迁移旧默认值，绝不把另一版本的用户自定义值误改：
+        // - v0 (RNNoise): 旧默认 0.85 → 0.75（保留用户手调的 1.0 等自定义值）
+        // - v1 (1.2.56 DF3): 旧默认 1.0 → 0.75（保留用户手调的 0.85 等自定义值）
+        if (settings.DenoiseEngineVersion <= 0)
+        {
+            if (MathF.Abs(settings.DenoiseStrength - 0.85f) < 0.001f)
+                settings.DenoiseStrength = 0.75f;
+            settings.DenoiseEngineVersion = CurrentDenoiseEngineVersion;
+        }
+        else if (settings.DenoiseEngineVersion == 1)
+        {
+            if (MathF.Abs(settings.DenoiseStrength - 1.0f) < 0.001f)
+                settings.DenoiseStrength = 0.75f;
+            settings.DenoiseEngineVersion = CurrentDenoiseEngineVersion;
+        }
+    }
+
     /// <summary>
-    /// Path-based save overload (testable). Writes a sibling temporary file, then atomically
-    /// replaces the primary file while retaining a last-known-good backup.
+    /// Path-based save overload (testable). Serialized under _saveLock; writes a sibling temporary
+    /// file, then atomically replaces the primary file while retaining a last-known-good backup.
     /// </summary>
     internal void Save(string path)
     {
-        if (DenoiseEngineVersion < 1) DenoiseEngineVersion = 1;
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        lock (_saveLock)
         {
-            string? directory = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            if (DenoiseEngineVersion < CurrentDenoiseEngineVersion)
+                DenoiseEngineVersion = CurrentDenoiseEngineVersion;
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                string? directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
-            File.WriteAllText(temp, JsonSerializer.Serialize(this,
-                new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(temp, JsonSerializer.Serialize(this, WriteOptions));
 
-            if (File.Exists(path))
-                File.Replace(temp, path, BackupPath(path), ignoreMetadataErrors: true);
-            else
-                File.Move(temp, path);
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "Failed to save settings to {Path}; keeping in-memory values", path);
-            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                if (File.Exists(path))
+                {
+                    if (IsValidSettingsObjectFile(path))
+                        File.Replace(temp, path, BackupPath(path), ignoreMetadataErrors: true);
+                    else
+                        File.Move(temp, path, overwrite: true);
+                }
+                else
+                {
+                    File.Move(temp, path, overwrite: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "Failed to save settings to {Path}; keeping in-memory values", path);
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
         }
     }
 }

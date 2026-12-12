@@ -3,6 +3,8 @@ using NAudio.Wave;
 using System.Collections.Generic;
 using System;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
 namespace VoicePipe.Audio;
@@ -21,192 +23,346 @@ public readonly record struct MicrophoneCapturePacket(
     public bool TimestampReliable => !HasTimestampError && QpcPosition100Ns != 0;
 }
 
+internal interface IMicCaptureSession : IDisposable
+{
+    WaveFormat WaveFormat { get; }
+    event EventHandler<WasapiCapturePacket>? DataAvailable;
+    event EventHandler<StoppedEventArgs>? RecordingStopped;
+    void StartRecording();
+    void StopRecording();
+}
+
+internal sealed class WasapiMicCaptureSession : IMicCaptureSession
+{
+    private readonly MMDevice _device;
+    private readonly TimestampedWasapiCapture _capture;
+
+    public WasapiMicCaptureSession(string deviceId)
+    {
+        using var enumerator = new MMDeviceEnumerator();
+        var dev = enumerator.GetDevice(deviceId);
+        if (dev == null || dev.State != DeviceState.Active)
+        {
+            try { dev?.Dispose(); } catch { }
+            throw new InvalidOperationException($"Microphone device unavailable: {deviceId}");
+        }
+        try
+        {
+            _device = dev;
+            _capture = new TimestampedWasapiCapture(dev);
+        }
+        catch
+        {
+            try { dev.Dispose(); } catch { }
+            throw;
+        }
+    }
+
+    public WaveFormat WaveFormat => _capture.WaveFormat;
+
+    public event EventHandler<WasapiCapturePacket>? DataAvailable
+    {
+        add => _capture.DataAvailable += value;
+        remove => _capture.DataAvailable -= value;
+    }
+
+    public event EventHandler<StoppedEventArgs>? RecordingStopped
+    {
+        add => _capture.RecordingStopped += value;
+        remove => _capture.RecordingStopped -= value;
+    }
+
+    public void StartRecording() => _capture.StartRecording();
+    public void StopRecording() => _capture.StopRecording();
+
+    public void Dispose()
+    {
+        try { _capture.Dispose(); } catch { }
+        try { _device.Dispose(); } catch { }
+    }
+}
+
 public class MicCapturer : IDisposable
 {
-    private TimestampedWasapiCapture? _capture;
-    private MMDevice? _device;
-    private bool _disposed;
-    private readonly object _sync = new(); // ★ 保护 _capture/_device，防止后台初始化与 Stop 并发竞态 (B3)
+    /// <summary>每代会话独占的回调租约、转换缓冲、首包标记与单次释放所有权，杜绝跨代污染与重复释放。</summary>
+    private sealed class SessionSlot
+    {
+        public readonly IMicCaptureSession Session;
+        public readonly string DeviceId;
+        public readonly int Generation;
+        public float[] ConvertBuffer = new float[8192];
+        private int _firstPacketPending = 1;
+        private int _disposed;
 
-    // ★ 世代计数器：每次 Start() 时递增，Stop() 也递增。
-    // Task.Run 拿到锁后检查世代号是否与启动时一致，
-    // 不一致说明期间有人调了 Stop() 或新的 Start()，丢弃本次初始化结果。
+        public SessionSlot(IMicCaptureSession session, string deviceId, int generation)
+        {
+            Session = session;
+            DeviceId = deviceId;
+            Generation = generation;
+        }
+
+        public bool ConsumeFirstPacketFlag() => Interlocked.Exchange(ref _firstPacketPending, 0) != 0;
+
+        public void StopAndDisposeOnce()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { Session.StopRecording(); } catch (Exception ex) { Serilog.Log.Warning(ex, "MicCapturer: 停止时异常"); }
+            try { Session.Dispose(); } catch (Exception ex) { Serilog.Log.Warning(ex, "MicCapturer: 释放时异常"); }
+        }
+    }
+
+    private readonly Func<string, IMicCaptureSession> _sessionFactory;
+    private readonly int _reconnectDelayMs;
+    private readonly int _maxReconnectAttempts;
+    private readonly CallbackOwnership<SessionSlot> _dataCallbackLease = new();
+    private readonly List<Task> _pendingTasks = new();
+    private SessionSlot? _activeSlot;
+    private volatile bool _disposed;
+    private readonly object _sync = new();
+
+    private static readonly FieldInfo? MmDeviceCollectionField =
+        typeof(MMDeviceCollection).GetField("mmDeviceCollection", BindingFlags.Instance | BindingFlags.NonPublic);
+
     private int _generation;
-
-    // ★ 重连计数器：防止设备持续不稳定时无限重试刷日志。每次用户主动 Start 重置为 0。
     private int _reconnectAttempts;
-    private const int MaxReconnectAttempts = 10;
-
-    // ★ 当前正在捕获的设备 ID（启动后由后台线程赋值，主线程读）。
-    // PipelineManager 据此判断启动新管线时是否还在采同一个麦克风，能否跳过整次拆建。
     private volatile string? _currentDeviceId;
+
     public string? CurrentDeviceId => _currentDeviceId;
-    public bool IsAlive => _capture != null && !_disposed;
+    public bool IsAlive => Volatile.Read(ref _activeSlot) != null && !_disposed;
 
     public event EventHandler<MicrophoneCapturePacket>? SamplesAvailable;
-    public WaveFormat? OutputFormat => _capture?.WaveFormat;
+    public event EventHandler<string>? CaptureFailed;
+    public WaveFormat? OutputFormat => Volatile.Read(ref _activeSlot)?.Session.WaveFormat;
 
-    // ★ 复用的转换缓冲区，避免每次 DataAvailable 回调都 new float[]。
-    // 安全性：消费链同步（FeedMic → Resample → RingBuffer.Write 立即拷走），回调返回前数据已被复制。
-    private float[] _convertBuffer = new float[8192];
+    public MicCapturer()
+        : this(deviceId => new WasapiMicCaptureSession(deviceId), reconnectDelayMs: 2000, maxReconnectAttempts: 10)
+    {
+    }
+
+    internal MicCapturer(
+        Func<string, IMicCaptureSession> sessionFactory,
+        int reconnectDelayMs = 50,
+        int maxReconnectAttempts = 10)
+    {
+        _sessionFactory = sessionFactory ?? throw new ArgumentNullException(nameof(sessionFactory));
+        _reconnectDelayMs = Math.Max(10, reconnectDelayMs);
+        _maxReconnectAttempts = Math.Max(1, maxReconnectAttempts);
+    }
 
     /// <summary>在后台线程上初始化并启动 WASAPI 捕获，避免阻塞 UI 线程。</summary>
-    public void Start(string deviceId) => StartCore(deviceId, userRequested: true);
+    public void Start(string deviceId) => StartCore(deviceId, userRequested: true, expectedGeneration: null);
 
-    private void StartCore(string deviceId, bool userRequested)
+    private void TrackTaskLocked(Task task)
     {
+        _pendingTasks.RemoveAll(t => t.IsCompleted);
+        _pendingTasks.Add(task);
+    }
+
+    private void StartCore(string deviceId, bool userRequested, int? expectedGeneration)
+    {
+        SessionSlot? previousSlot;
         int myGeneration;
         lock (_sync)
         {
-            Stop(); // 先停掉当前的
-            myGeneration = ++_generation; // 记录本次世代号
-            if (userRequested) _reconnectAttempts = 0;
+            if (_disposed) return;
+            // 自动重试必须在同一把 _sync 锁内校验预期世代，防止越过 Stop() 或覆盖用户新选麦克风。
+            if (expectedGeneration.HasValue && Volatile.Read(ref _generation) != expectedGeneration.Value)
+                return;
+            previousSlot = DetachSlotLocked();
+            myGeneration = Volatile.Read(ref _generation);
+            if (userRequested) Interlocked.Exchange(ref _reconnectAttempts, 0);
+
+            // 在锁外异步释放旧会话并启动新会话，同时在 _sync 内登记在途任务供服务重启/停机排空。
+            if (previousSlot != null)
+            {
+                var slotToStop = previousSlot;
+                TrackTaskLocked(Task.Run(slotToStop.StopAndDisposeOnce));
+            }
+            TrackTaskLocked(Task.Run(() => InitializeAndStartSession(deviceId, myGeneration)));
         }
-
-        // 在 MTA 线程中做 WASAPI 初始化
-        Task.Run(() =>
-        {
-            TimestampedWasapiCapture? cap = null;
-            MMDevice? dev = null;
-            try
-            {
-                // 先在锁外做耗时的 COM 初始化（避免长时间持锁）
-                using var enumerator = new MMDeviceEnumerator();
-                dev = enumerator.GetDevice(deviceId);
-                cap = new TimestampedWasapiCapture(dev);
-
-                lock (_sync)
-                {
-                    // ★ 世代检查：若期间调了 Stop() 或新的 Start()，世代号已变，丢弃本次结果
-                    if (_disposed || _generation != myGeneration)
-                    {
-                        Serilog.Log.Information("MicCapturer: 初始化被取消（世代变更），丢弃 {Id}", deviceId);
-                        try { cap.Dispose(); } catch { }
-                        try { dev.Dispose(); } catch { }
-                        return;
-                    }
-
-                    _device = dev;
-                    _capture = cap;
-                    var capturedDeviceId = deviceId;
-                    var capturedGeneration = myGeneration;
-
-                    _capture.DataAvailable += OnDataAvailable;
-                    _capture.RecordingStopped += (_, e) =>
-                    {
-                        if (e.Exception != null)
-                            Serilog.Log.Error(e.Exception, "MicCapturer: 录音停止异常");
-                        else
-                            Serilog.Log.Information("MicCapturer: 停止");
-
-                        // ★ 自动重连：设备短暂断连（USB/蓝牙抖动）后 WasapiCapture 触发 RecordingStopped。
-                        //   如果不是用户主动 Stop（generation 未变 + 未 Dispose），延迟 2 秒后用原 deviceId 重试。
-                        //   重试期间持续检查 generation，若用户手动切了麦克风就放弃重连。
-                        bool shouldReconnect;
-                        TimestampedWasapiCapture? stoppedCapture = null;
-                        lock (_sync)
-                        {
-                            shouldReconnect = !_disposed && _generation == capturedGeneration;
-                            // 清掉当前 capture 引用，让重连能重建；旧对象在回调返回后后台释放。
-                            if (shouldReconnect)
-                            {
-                                stoppedCapture = _capture;
-                                _capture = null;
-                                _device = null;
-                                _currentDeviceId = null;
-                            }
-                        }
-                        if (stoppedCapture != null)
-                        {
-                            _ = Task.Run(() =>
-                            {
-                                try { stoppedCapture.Dispose(); } catch { }
-                                try { dev.Dispose(); } catch { }
-                            });
-                        }
-                        if (shouldReconnect)
-                        {
-                            // ★ 重试次数限制：防止设备持续不稳定时无限重连刷日志。
-                            //   每次用户主动 Start 重置计数（见 Start 方法）。达到上限后放弃，
-                            //   用户可手动切换麦克风重新触发 Start（重置计数）。
-                            _reconnectAttempts++;
-                            if (_reconnectAttempts > MaxReconnectAttempts)
-                            {
-                                Serilog.Log.Error("MicCapturer: 设备 {Id} 重连已达上限 {Max} 次，放弃重连", capturedDeviceId, MaxReconnectAttempts);
-                            }
-                            else
-                            {
-                                Serilog.Log.Warning("MicCapturer: 设备断连，2 秒后自动重连 {Id}（第 {N} 次）", capturedDeviceId, _reconnectAttempts);
-                                _ = Task.Run(async () =>
-                                {
-                                    await Task.Delay(2000);
-                                    lock (_sync)
-                                    {
-                                        if (_disposed || _generation != capturedGeneration) return;
-                                    }
-                                    Serilog.Log.Information("MicCapturer: 正在重连 {Id}", capturedDeviceId);
-                                    // Auto reconnect must retain the bounded failure budget.  It creates a
-                                    // new generation only after the stopped generation has been validated.
-                                    StartCore(capturedDeviceId, userRequested: false);
-                                });
-                            }
-                        }
-                    };
-                    _capture.StartRecording();
-                    _currentDeviceId = deviceId; // ★ 记录设备 ID 供复用判断
-                    Serilog.Log.Information("MicCapturer: 开始捕获 {Id} 格式={Rate}Hz/{Ch}ch/{Bits}bit {Enc}",
-                        deviceId,
-                        _capture.WaveFormat.SampleRate,
-                        _capture.WaveFormat.Channels,
-                        _capture.WaveFormat.BitsPerSample,
-                        _capture.WaveFormat.Encoding);
-                }
-            }
-            catch (Exception ex)
-            {
-                Serilog.Log.Error(ex, "MicCapturer: 初始化失败");
-                try { cap?.Dispose(); } catch { }
-                try { dev?.Dispose(); } catch { }
-                lock (_sync) { if (_generation == myGeneration) { _capture = null; _device = null; } }
-            }
-        });
     }
 
-    private void OnDataAvailable(object? sender, WasapiCapturePacket e)
+    private void InitializeAndStartSession(string deviceId, int myGeneration)
     {
-        if (e.BytesRecorded == 0) return;
-        int count = ConvertToFloat32(e.Buffer, e.BytesRecorded, e.Format);
-        if (count > 0)
+        SessionSlot? slot = null;
+        IMicCaptureSession? rawSession = null;
+        try
         {
+            if (_disposed || Volatile.Read(ref _generation) != myGeneration) return;
+            rawSession = _sessionFactory(deviceId);
+            slot = new SessionSlot(rawSession, deviceId, myGeneration);
+            var boundSlot = slot;
+
+            rawSession.DataAvailable += (_, packet) => OnDataAvailable(boundSlot, packet);
+            rawSession.RecordingStopped += (_, e) => OnSessionStopped(boundSlot, e.Exception);
+
+            bool adopted = false;
+            lock (_sync)
+            {
+                if (_disposed || Volatile.Read(ref _generation) != myGeneration)
+                {
+                    Serilog.Log.Information("MicCapturer: 初始化被取消（世代变更），丢弃 {Id}", deviceId);
+                }
+                else
+                {
+                    _activeSlot = slot;
+                    _currentDeviceId = deviceId;
+                    _dataCallbackLease.Handover(slot, () => { });
+                    adopted = true;
+                }
+            }
+
+            if (!adopted)
+            {
+                slot.StopAndDisposeOnce();
+                return;
+            }
+
+            // 在锁外启动录制，防止同步回调重入 _sync；若启动期间已被 Stop() 撤销则直接清理。
+            rawSession.StartRecording();
+            if (_disposed || Volatile.Read(ref _generation) != myGeneration)
+            {
+                slot.StopAndDisposeOnce();
+                return;
+            }
+            Serilog.Log.Information("MicCapturer: 开始捕获 {Id} 格式={Rate}Hz/{Ch}ch/{Bits}bit {Enc}",
+                deviceId,
+                rawSession.WaveFormat.SampleRate,
+                rawSession.WaveFormat.Channels,
+                rawSession.WaveFormat.BitsPerSample,
+                rawSession.WaveFormat.Encoding);
+        }
+        catch (Exception ex)
+        {
+            bool cancelled = _disposed || Volatile.Read(ref _generation) != myGeneration;
+            if (cancelled)
+                Serilog.Log.Information("MicCapturer: 启动过程已被停止/切麦取消 {Id}", deviceId);
+            else
+                Serilog.Log.Error(ex, "MicCapturer: 初始化/启动失败 {Id}", deviceId);
+            SessionSlot? toDispose = slot;
+            lock (_sync)
+            {
+                if (slot != null && ReferenceEquals(_activeSlot, slot))
+                {
+                    _dataCallbackLease.Revoke();
+                    _activeSlot = null;
+                    _currentDeviceId = null;
+                }
+            }
+            if (toDispose != null) toDispose.StopAndDisposeOnce();
+            else if (rawSession != null) { try { rawSession.Dispose(); } catch { } }
+            if (!cancelled)
+                HandleInterruption(deviceId, myGeneration, ex.Message);
+        }
+    }
+
+    private void OnSessionStopped(SessionSlot stoppedSlot, Exception? error)
+    {
+        if (error != null)
+            Serilog.Log.Error(error, "MicCapturer: 录音停止异常");
+        else
+            Serilog.Log.Information("MicCapturer: 停止");
+
+        if (_disposed || Volatile.Read(ref _generation) != stoppedSlot.Generation)
+            return;
+
+        bool wasActive;
+        lock (_sync)
+        {
+            wasActive = !_disposed &&
+                        Volatile.Read(ref _generation) == stoppedSlot.Generation &&
+                        ReferenceEquals(_activeSlot, stoppedSlot);
+            if (wasActive)
+            {
+                _dataCallbackLease.Revoke();
+                _activeSlot = null;
+                _currentDeviceId = null;
+                TrackTaskLocked(Task.Run(stoppedSlot.StopAndDisposeOnce));
+            }
+        }
+
+        if (!wasActive) return;
+
+        HandleInterruption(stoppedSlot.DeviceId, stoppedSlot.Generation, error?.Message ?? "设备断开");
+    }
+
+    private void HandleInterruption(string deviceId, int failedGeneration, string reason)
+    {
+        bool shouldScheduleRetry = false;
+        bool retriesExhausted = false;
+        int attempt = 0;
+
+        lock (_sync)
+        {
+            if (_disposed || Volatile.Read(ref _generation) != failedGeneration) return;
+            attempt = Interlocked.Increment(ref _reconnectAttempts);
+            if (attempt <= _maxReconnectAttempts)
+                shouldScheduleRetry = true;
+            else
+                retriesExhausted = true;
+        }
+
+        if (retriesExhausted)
+        {
+            string msg = $"麦克风设备不可用（{reason}），已重试 {_maxReconnectAttempts} 次";
+            Serilog.Log.Error("MicCapturer: {Msg} Id={Id}", msg, deviceId);
+            CaptureFailed?.Invoke(this, msg);
+            return;
+        }
+
+        if (shouldScheduleRetry)
+        {
+            Serilog.Log.Warning("MicCapturer: 设备中断，{Delay}ms 后自动重连 {Id}（第 {N}/{Max} 次）",
+                _reconnectDelayMs, deviceId, attempt, _maxReconnectAttempts);
+            int delayMs = _reconnectDelayMs;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                // 传入 expectedGeneration：在 StartCore 的 _sync 锁内原子校验，绝不越过 Stop/切麦。
+                StartCore(deviceId, userRequested: false, expectedGeneration: failedGeneration);
+            });
+        }
+    }
+
+    private void OnDataAvailable(SessionSlot slot, WasapiCapturePacket e)
+    {
+        if (e.BytesRecorded == 0 || Volatile.Read(ref _generation) != slot.Generation) return;
+        _dataCallbackLease.TryRun(slot, () =>
+        {
+            int count = ConvertToFloat32(slot, e.Buffer, e.BytesRecorded, e.Format);
+            if (count <= 0) return;
+
+            // 首包无锁清零重试计数：绝不在持有 _dataCallbackLease 时反取 _sync，杜绝与 Stop/切麦的 AB-BA 死锁。
+            bool firstPacket = slot.ConsumeFirstPacketFlag();
+            if (firstPacket && Volatile.Read(ref _generation) == slot.Generation)
+                Interlocked.Exchange(ref _reconnectAttempts, 0);
+
             SamplesAvailable?.Invoke(this, new MicrophoneCapturePacket(
-                _convertBuffer,
+                slot.ConvertBuffer,
                 count,
                 e.Format,
                 e.DevicePosition,
                 e.QpcPosition100Ns,
-                e.HasDiscontinuity,
+                e.HasDiscontinuity || firstPacket,
                 e.HasTimestampError));
-        }
+        });
     }
 
-    /// <summary>
-    /// 将 PCM 字节转换为 float32，写入复用缓冲 _convertBuffer，返回有效样本数。
-    /// </summary>
-    private int ConvertToFloat32(byte[] buffer, int bytesRecorded, WaveFormat fmt)
+    private static int ConvertToFloat32(SessionSlot slot, byte[] buffer, int bytesRecorded, WaveFormat fmt)
     {
         if (fmt.Encoding == WaveFormatEncoding.IeeeFloat)
         {
             int sampleCount = bytesRecorded / 4;
-            if (_convertBuffer.Length < sampleCount) _convertBuffer = new float[sampleCount];
-            Buffer.BlockCopy(buffer, 0, _convertBuffer, 0, bytesRecorded);
+            if (slot.ConvertBuffer.Length < sampleCount) slot.ConvertBuffer = new float[sampleCount];
+            Buffer.BlockCopy(buffer, 0, slot.ConvertBuffer, 0, bytesRecorded);
             return sampleCount;
         }
         else
         {
             int bytesPerSample = fmt.BitsPerSample / 8;
             int sampleCount = bytesRecorded / bytesPerSample;
-            if (_convertBuffer.Length < sampleCount) _convertBuffer = new float[sampleCount];
-            var floats = _convertBuffer;
+            if (slot.ConvertBuffer.Length < sampleCount) slot.ConvertBuffer = new float[sampleCount];
+            var floats = slot.ConvertBuffer;
 
             switch (fmt.BitsPerSample)
             {
@@ -218,14 +374,13 @@ public class MicCapturer : IDisposable
                     for (int i = 0; i < sampleCount; i++)
                     {
                         int offset = i * 3;
-                        // 24-bit signed: shift into high 3 bytes of int32, then shift back for sign extension
                         int sample = (buffer[offset] << 8) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 24);
-                        floats[i] = (sample >> 8) / 8388608f; // 2^23
+                        floats[i] = (sample >> 8) / 8388608f;
                     }
                     break;
                 case 32:
                     for (int i = 0; i < sampleCount; i++)
-                        floats[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f; // 2^31
+                        floats[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f;
                     break;
                 default:
                     Serilog.Log.Warning("MicCapturer: 不支持的位深度 {Bits}", fmt.BitsPerSample);
@@ -235,41 +390,33 @@ public class MicCapturer : IDisposable
         }
     }
 
-    public void Stop()
+    private SessionSlot? DetachSlotLocked()
     {
-        lock (_sync)
-        {
-            _generation++; // ★ 使任何正在进行的 Task.Run 世代失效
-            if (_capture != null)
-            {
-                try
-                {
-                    _capture.StopRecording();
-                    _capture.DataAvailable -= OnDataAvailable;
-                    _capture.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Serilog.Log.Warning(ex, "MicCapturer: 停止时异常");
-                }
-                _capture = null;
-            }
-            _device?.Dispose();
-            _device = null;
-            _currentDeviceId = null;
-        }
+        Interlocked.Increment(ref _generation);
+        _dataCallbackLease.Revoke();
+        var slot = _activeSlot;
+        _activeSlot = null;
+        _currentDeviceId = null;
+        return slot;
     }
 
-    // VB-Audio 虚拟线的录音端（CABLE Output 等）必须从麦克风列表排除：
-    // 它是 VoicePipe 输出目标 CABLE Input 的另一端，选它当麦克风会形成
-    // 混音→CABLE Input→CABLE Output→采集→再混音 的反馈环路，声音指数级冲到满刻度（嗡嗡/嘟嘟）。
+    public void Stop()
+    {
+        SessionSlot? slotToStop;
+        lock (_sync)
+        {
+            slotToStop = DetachSlotLocked();
+        }
+        slotToStop?.StopAndDisposeOnce();
+    }
+
     private static readonly string[] LoopbackMarkers =
     {
-        "CABLE Output",   // VB-Cable 主线录音端
-        "CABLE-A Output", // VB-Cable A+B
+        "CABLE Output",
+        "CABLE-A Output",
         "CABLE-B Output",
-        "VB-Audio",       // VB-Audio 系列虚拟设备统称
-        "VoiceMeeter Out",// VoiceMeeter 虚拟输出端
+        "VB-Audio",
+        "VoiceMeeter Out",
         "VoiceMeeter Aux Out",
     };
 
@@ -281,11 +428,6 @@ public class MicCapturer : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// 按设备 ID 判断是否为虚拟回环录音端（CABLE Output 等）。
-    /// 供管线启动前兜底校验：即使设置里残留了回环设备 ID，也拒绝启动以防反馈环路。
-    /// 解析失败（设备不存在）时返回 false（让正常流程处理"找不到设备"）。
-    /// </summary>
     public static bool IsLoopbackDeviceId(string deviceId)
     {
         if (string.IsNullOrEmpty(deviceId)) return false;
@@ -301,25 +443,43 @@ public class MicCapturer : IDisposable
         }
     }
 
+    private static void ReleaseMmDeviceCollection(MMDeviceCollection collection)
+    {
+        if (MmDeviceCollectionField == null) return;
+        try
+        {
+            if (MmDeviceCollectionField.GetValue(collection) is object comObj)
+                Marshal.ReleaseComObject(comObj);
+        }
+        catch { }
+    }
+
     public static List<MicInfo> GetAvailableMics()
     {
         var result = new List<MicInfo>();
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            var col = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-            for (int i = 0; i < col.Count; i++)
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+            try
             {
-                using var dev = col[i];
-                // ★ 过滤虚拟回环录音端，防止反馈环路（嗡嗡/嘟嘟声）
-                if (IsLoopbackCaptureDevice(dev.FriendlyName))
+                foreach (var d in devices)
                 {
-                    // ★ 每个设备只记一次日志（GetAvailableMics 每 2 秒调一次，否则刷屏）
-                    if (_loggedExcludedDevices.Add(dev.ID))
-                        Serilog.Log.Information("MicCapturer: 已排除虚拟回环设备 {Name}（防反馈环路）", dev.FriendlyName);
-                    continue;
+                    try
+                    {
+                        if (IsLoopbackCaptureDevice(d.FriendlyName))
+                            continue;
+                        result.Add(new MicInfo(d.ID, d.FriendlyName));
+                    }
+                    finally
+                    {
+                        d.Dispose();
+                    }
                 }
-                result.Add(new MicInfo(dev.ID, dev.FriendlyName));
+            }
+            finally
+            {
+                ReleaseMmDeviceCollection(devices);
             }
         }
         catch (Exception ex)
@@ -329,16 +489,40 @@ public class MicCapturer : IDisposable
         return result;
     }
 
-    // 已记录过"已排除"日志的回环设备 ID 集合，避免每 2 秒枚举重复刷屏
-    private static readonly HashSet<string> _loggedExcludedDevices = new();
+    internal async Task<bool> DisposeAndWaitAsync(TimeSpan? timeout = null)
+    {
+        SessionSlot? slotToStop;
+        Task[] pending;
+        lock (_sync)
+        {
+            _disposed = true;
+            slotToStop = DetachSlotLocked();
+            if (slotToStop != null)
+                TrackTaskLocked(Task.Run(slotToStop.StopAndDisposeOnce));
+            _pendingTasks.RemoveAll(t => t.IsCompleted);
+            pending = _pendingTasks.ToArray();
+        }
+        if (pending.Length == 0) return true;
+        try
+        {
+            await Task.WhenAll(pending).WaitAsync(timeout ?? TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public void Dispose()
     {
+        SessionSlot? slotToStop;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
+            slotToStop = DetachSlotLocked();
         }
-        Stop();
+        slotToStop?.StopAndDisposeOnce();
     }
 }

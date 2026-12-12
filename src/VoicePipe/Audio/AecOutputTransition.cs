@@ -14,17 +14,45 @@ internal sealed class AecOutputTransition
         if (!healthyAecOutput)
         {
             _wet = 0;
-            Array.Copy(microphone, destination, MicrophoneFrameProcessor.FrameSize);
+            CopySanitized(microphone, destination);
             return;
         }
         float target = useAec ? 1f : 0f;
+        if (_wet == target)
+        {
+            if (useAec)
+            {
+                for (int i = 0; i < MicrophoneFrameProcessor.FrameSize; i++)
+                {
+                    float mic = float.IsFinite(microphone[i]) ? microphone[i] : 0f;
+                    float aec = aecOutput[i];
+                    destination[i] = float.IsFinite(aec) ? aec : mic;
+                }
+            }
+            else
+            {
+                CopySanitized(microphone, destination);
+            }
+            return;
+        }
         float step = 1f / FadeSamples;
         for (int i = 0; i < MicrophoneFrameProcessor.FrameSize; i++)
         {
             _wet = target > _wet ? Math.Min(target, _wet + step) : Math.Max(target, _wet - step);
-            destination[i] = aecOutput[i] * _wet + microphone[i] * (1 - _wet);
+            float mic = float.IsFinite(microphone[i]) ? microphone[i] : 0f;
+            float aec = aecOutput[i];
+            destination[i] = float.IsFinite(aec) ? aec * _wet + mic * (1 - _wet) : mic;
         }
     }
 
-    internal void Reset() => _wet = 1f;
+    private static void CopySanitized(float[] source, float[] destination)
+    {
+        for (int i = 0; i < MicrophoneFrameProcessor.FrameSize; i++)
+        {
+            float s = source[i];
+            destination[i] = float.IsFinite(s) ? s : 0f;
+        }
+    }
+
+    internal void Reset(bool startWet = false) => _wet = startWet ? 1f : 0f;
 }

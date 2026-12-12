@@ -27,6 +27,12 @@ internal sealed class RenderReferenceChannel
     private ulong _nextReadDevicePosition;
     private ulong _nextReadQpcPosition100Ns;
     private ulong _qpcRemainder;
+    private int _unreliableFramesRemaining;
+    private bool _hasPendingReliableAnchor;
+    private int _pendingAnchorOffsetFrames;
+    private ulong _pendingAnchorDevicePosition;
+    private ulong _pendingAnchorQpc100Ns;
+    private ulong _pendingAnchorQpcRemainder;
     private RenderPacketContinuity _packetContinuity;
     private RenderReferenceEvents _pendingEvents;
     private bool _recoveringTiming;
@@ -107,6 +113,8 @@ internal sealed class RenderReferenceChannel
                 _consecutiveReliablePackets = 0;
                 _hasReliableReadTiming = false;
                 _lastReadFrameTimingReliable = false;
+                _hasPendingReliableAnchor = false;
+                _pendingAnchorOffsetFrames = 0;
             }
             else if (_recoveringTiming)
             {
@@ -140,21 +148,45 @@ internal sealed class RenderReferenceChannel
             events = events with { DroppedFrames = RenderPacketContinuity.AddCount(events.DroppedFrames, droppedFrames) };
             _pendingEvents = RenderPacketContinuity.Accumulate(_pendingEvents, events);
 
-            // Only an empty queue can acquire a new timing anchor. Later writes cannot
-            // retimestamp old samples, even after packet timing has recovered.
-            if (_availableFrames == 0)
+            // Only an empty queue acquires an immediate timing anchor; never retimestamp older
+            // queued samples. When reliable packet timing has recovered and all prior unreliable
+            // frames have drained from a non-empty queue, record a pending anchor at the write
+            // boundary so read timing recovers once those older reliable frames finish draining.
+            if (!_hasReliablePacketTiming)
             {
-                _hasReliableReadTiming = _hasReliablePacketTiming;
+                _hasReliableReadTiming = false;
+                _hasPendingReliableAnchor = false;
+                _pendingAnchorOffsetFrames = 0;
+                _unreliableFramesRemaining = _availableFrames + incoming;
+            }
+            else if (_availableFrames == 0)
+            {
+                _hasReliableReadTiming = true;
+                _hasPendingReliableAnchor = false;
+                _pendingAnchorOffsetFrames = 0;
+                _unreliableFramesRemaining = 0;
                 _nextReadDevicePosition = RenderPacketContinuity.AddSaturating(devicePosition, (ulong)sourceStart);
                 ulong skippedUnits = (ulong)sourceStart * 10_000_000;
                 _nextReadQpcPosition100Ns = RenderPacketContinuity.AddSaturating(qpcPosition100Ns, skippedUnits / AudioFormat.SampleRate);
                 _qpcRemainder = skippedUnits % AudioFormat.SampleRate;
             }
+            else if (!_hasReliableReadTiming && !_hasPendingReliableAnchor && _unreliableFramesRemaining == 0)
+            {
+                _hasPendingReliableAnchor = true;
+                _pendingAnchorOffsetFrames = _availableFrames;
+                _pendingAnchorDevicePosition = RenderPacketContinuity.AddSaturating(devicePosition, (ulong)sourceStart);
+                ulong skippedUnits = (ulong)sourceStart * 10_000_000;
+                _pendingAnchorQpc100Ns = RenderPacketContinuity.AddSaturating(qpcPosition100Ns, skippedUnits / AudioFormat.SampleRate);
+                _pendingAnchorQpcRemainder = skippedUnits % AudioFormat.SampleRate;
+            }
 
             for (int frame = sourceStart; frame < frames; frame++)
             {
                 for (int channel = 0; channel < ChannelCount; channel++)
-                    _buffer[_writeFrame * ChannelCount + channel] = samples[frame * inputChannels + Math.Min(channel, inputChannels - 1)];
+                {
+                    float sample = samples[frame * inputChannels + Math.Min(channel, inputChannels - 1)];
+                    _buffer[_writeFrame * ChannelCount + channel] = float.IsFinite(sample) ? sample : 0f;
+                }
                 _writeFrame = (_writeFrame + 1) % _capacityFrames;
                 _availableFrames++;
             }
@@ -173,9 +205,10 @@ internal sealed class RenderReferenceChannel
 
     private void DropOldestLocked(int frames)
     {
+        if (frames <= 0) return;
         _readFrame = (_readFrame + frames) % _capacityFrames;
         _availableFrames -= frames;
-        AdvanceReadTimingLocked(frames);
+        ConsumeReadTimingLocked(frames);
     }
 
     private void RecordOverrunLocked(long frames) { OverrunSamples += frames; _intervalOverrunSamples += frames; }
@@ -195,7 +228,7 @@ internal sealed class RenderReferenceChannel
             if (_hasReliableReadTiming) { _lastReadFrameTiming = new(_nextReadDevicePosition, _nextReadQpcPosition100Ns, frameSize); _lastReadFrameTimingReliable = true; }
             for (int i = 0; i < frameSize; i++) { Array.Copy(_buffer, _readFrame * ChannelCount, destination, destinationOffset + i * ChannelCount, ChannelCount); _readFrame = (_readFrame + 1) % _capacityFrames; }
             _availableFrames -= frameSize;
-            AdvanceReadTimingLocked(frameSize);
+            ConsumeReadTimingLocked(frameSize);
             _currentConsecutiveUnavailableFrames = 0;
             return new(status, frameSize, _availableFrames, events);
         }
@@ -211,7 +244,7 @@ internal sealed class RenderReferenceChannel
             if (_hasReliableReadTiming) { _lastReadFrameTiming = new(_nextReadDevicePosition, _nextReadQpcPosition100Ns, frameSize); _lastReadFrameTimingReliable = true; }
             for (int i = 0; i < frameSize; i++) { destination[destinationOffset + i * channelCount + channelIndex] = _buffer[_readFrame * ChannelCount + Math.Min(channelIndex, ChannelCount - 1)]; _readFrame = (_readFrame + 1) % _capacityFrames; }
             _availableFrames -= frameSize;
-            AdvanceReadTimingLocked(frameSize);
+            ConsumeReadTimingLocked(frameSize);
             _currentConsecutiveUnavailableFrames = 0;
             return new(status, frameSize, _availableFrames, events);
         }
@@ -239,6 +272,29 @@ internal sealed class RenderReferenceChannel
         return false;
     }
 
+    private void ConsumeReadTimingLocked(int frames)
+    {
+        if (frames <= 0) return;
+        AdvanceReadTimingLocked(frames);
+        if (_unreliableFramesRemaining > 0)
+            _unreliableFramesRemaining = Math.Max(0, _unreliableFramesRemaining - frames);
+        if (_hasPendingReliableAnchor)
+        {
+            _pendingAnchorOffsetFrames -= frames;
+            if (_pendingAnchorOffsetFrames <= 0)
+            {
+                int overshoot = -_pendingAnchorOffsetFrames;
+                _hasPendingReliableAnchor = false;
+                _pendingAnchorOffsetFrames = 0;
+                _hasReliableReadTiming = true;
+                _nextReadDevicePosition = _pendingAnchorDevicePosition;
+                _nextReadQpcPosition100Ns = _pendingAnchorQpc100Ns;
+                _qpcRemainder = _pendingAnchorQpcRemainder;
+                if (overshoot > 0) AdvanceReadTimingLocked(overshoot);
+            }
+        }
+    }
+
     private void AdvanceReadTimingLocked(int frames)
     {
         if (!_hasReliableReadTiming || frames <= 0) return;
@@ -253,6 +309,9 @@ internal sealed class RenderReferenceChannel
         _readFrame = _writeFrame = _availableFrames = 0;
         _hasReliableReadTiming = false;
         _lastReadFrameTimingReliable = false;
+        _unreliableFramesRemaining = 0;
+        _hasPendingReliableAnchor = false;
+        _pendingAnchorOffsetFrames = 0;
     }
 
     internal void ResetToLatestWindow(int samplesToKeep) { lock (_sync) { int keep = Math.Clamp(samplesToKeep, 0, _availableFrames); int drop = _availableFrames - keep; DropOldestLocked(drop); _trimmedSamples += drop; _intervalTrimmedSamples += drop; } }

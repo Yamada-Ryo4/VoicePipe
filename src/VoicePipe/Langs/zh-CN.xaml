@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">显示 VoicePipe</sys:String>
     <sys:String x:Key="StrTrayExit">退出</sys:String>
     <sys:String x:Key="StrNoiseGate">降噪</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">基于 DeepFilterNet3 神经网络的实时人声降噪，仅作用于麦克风路径，不影响 App 音频。强度滑块控制干湿混合（0=纯原声，1=最彻底去噪）。</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">基于 DeepFilterNet3 神经网络的实时人声降噪，仅作用于麦克风路径，不影响 App 音频。强度滑块控制频域最大降噪深度（0%=原声直通，默认 75% 兼顾压噪与防吞字，100%=强力压噪）。</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">启用降噪（仅麦克风）</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">阈值</sys:String>
     <sys:String x:Key="StrDenoiseStrength">强度</sys:String>
@@ -97,4 +97,20 @@
     <sys:String x:Key="StrOpenConsole">打开实时控制台</sys:String>
     <sys:String x:Key="StrDriverSection">驱动检测与修复</sys:String>
     <sys:String x:Key="StrDriverRepair">检测修复</sys:String>
+    <sys:String x:Key="StrDenoiseFailedStatus">⚠ 降噪引擎不可用，已安全旁路原声</sys:String>
+    <sys:String x:Key="StrDeviceOfflineSuffix"> (未连接)</sys:String>
+    <sys:String x:Key="StrSavedDeviceFallback">已保存设备</sys:String>
+    <sys:String x:Key="StrCableOk">VB-Cable 驱动状态正常，无需修复。</sys:String>
+    <sys:String x:Key="StrNoCable">未检测到 VB-Cable 驱动</sys:String>
+    <sys:String x:Key="StrCableRepairManual">未检测到 VB-Cable 虚拟声卡驱动。&#10;&#10;请前往 https://vb-audio.com/Cable/ 下载安装后重启电脑。&#10;&#10;是否打开下载页面？</sys:String>
+    <sys:String x:Key="StrCableRepairPrompt">检测到 VB-Cable 虚拟声卡驱动异常，VoicePipe 无法正常工作。&#10;&#10;是否尝试修复？（将卸载并重新安装 VB-Cable 驱动，需要管理员权限）</sys:String>
+    <sys:String x:Key="StrCableRepairing">正在修复 VB-Cable 驱动...</sys:String>
+    <sys:String x:Key="StrCableRepaired">VB-Cable 修复成功！</sys:String>
+    <sys:String x:Key="StrCableRepairRestart">VB-Cable 驱动已重新安装！&#10;&#10;建议立即重启电脑，让虚拟声卡驱动完全生效。&#10;&#10;是否现在重启？</sys:String>
+    <sys:String x:Key="StrCableRepairFail">VB-Cable 修复失败</sys:String>
+    <sys:String x:Key="StrCableRepairFailRestart">VB-Cable 修复后仍未检测到驱动。&#10;&#10;驱动可能已安装但需要重启电脑才能生效。&#10;是否现在重启？&#10;&#10;如果重启后仍无法使用，请手动前往 https://vb-audio.com/Cable/ 下载安装。</sys:String>
+    <sys:String x:Key="StrTroubleshootTitle">故障排除</sys:String>
+    <sys:String x:Key="StrTroubleshootDesc">如果 VB-Cable 设备失效或音频异常，可尝试重启 Windows 音频服务。</sys:String>
+    <sys:String x:Key="StrRestartAudioServiceBtn">重启音频服务</sys:String>
+    <sys:String x:Key="StrRepairVbCableBtn">检测修复</sys:String>
 </ResourceDictionary>

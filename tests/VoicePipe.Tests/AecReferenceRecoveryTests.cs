@@ -82,6 +82,44 @@ public sealed class AecReferenceRecoveryTests
     }
 
     [Fact]
+    public void SingleMinorBoundedPositionGapPreservesAecWhileRepeatedOrLargeGapsEscalate()
+    {
+        // Overflow boundary check: long.MinValue must never throw and must not be treated as minor.
+        Assert.False(SystemRenderReferenceManager.IsMinorBoundedPositionGap(new RenderReferenceEvents(
+            PositionGaps: 1, DevicePositionDelta: long.MinValue, QpcDelta100Ns: 0)));
+        Assert.False(SystemRenderReferenceManager.IsMinorBoundedPositionGap(new RenderReferenceEvents(
+            PositionGaps: 1, DevicePositionDelta: 384, QpcDelta100Ns: long.MinValue)));
+
+        using var h = new Harness();
+        h.Warm();
+        int resets = h.Aec.Resets, generation = h.Manager.Generation, captures = h.Aec.Captures;
+
+        // 1st minor 8 ms gap (exact match to real-world WASAPI loopback glitch: delta=384, qpc=80ms/10 = 80_000, flag=true)
+        h.StepWithPositionJump(jumpFrames: 384, flag: true);
+        Assert.Equal(resets, h.Aec.Resets);
+        Assert.Equal(generation, h.Manager.Generation);
+        Assert.Equal(captures + 1, h.Aec.Captures);
+
+        // 2nd minor 8 ms gap within burst window still preserves live AEC3
+        h.StepWithPositionJump(jumpFrames: 384, flag: true);
+        Assert.Equal(resets, h.Aec.Resets);
+        Assert.Equal(generation, h.Manager.Generation);
+        Assert.Equal(captures + 2, h.Aec.Captures);
+
+        // 3rd minor gap inside 2 s burst window escalates to normal generation bump + AEC reset
+        h.StepWithPositionJump(jumpFrames: 384, flag: true);
+        Assert.Equal(resets + 1, h.Aec.Resets);
+        Assert.NotEqual(generation, h.Manager.Generation);
+
+        // Large 100 ms position gap (4800 frames > 40 ms cap) ALWAYS escalates immediately
+        for (int i = 0; i < 60; i++) h.Step();
+        int resetsBeforeLarge = h.Aec.Resets, genBeforeLarge = h.Manager.Generation;
+        h.StepWithPositionJump(jumpFrames: 4800, flag: false);
+        Assert.Equal(resetsBeforeLarge + 1, h.Aec.Resets);
+        Assert.NotEqual(genBeforeLarge, h.Manager.Generation);
+    }
+
+    [Fact]
     public void StableRecoveryCannotBeSatisfiedByBacklogOrSeparatedGoodPackets()
     {
         using var h = new Harness();
@@ -264,6 +302,11 @@ public sealed class AecReferenceRecoveryTests
                 combined.AddRange(output.Samples.Take(output.Count));
             }
             return (combined.ToArray(), combined.Count);
+        }
+        public (float[] Samples, int Count) StepWithPositionJump(ulong jumpFrames, bool flag = false)
+        {
+            _position += jumpFrames;
+            return Step(flag: flag);
         }
         public void Dispose() { Processor.Dispose(); Manager.Dispose(); }
     }

@@ -20,7 +20,8 @@ internal sealed class RenderReferenceCapturer : IDisposable
     private long _sourceFramesProcessed;
     private RenderPacketContinuity _packetContinuity;
     private RenderReferenceEvents _pendingSourceEvents;
-    private bool _disposed;
+    private int _disposed;
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     internal event EventHandler<string>? CaptureStopped;
 
@@ -34,7 +35,7 @@ internal sealed class RenderReferenceCapturer : IDisposable
 
     public void Start()
     {
-        if (_disposed || _capture != null) return;
+        if (IsDisposed || _capture != null) return;
         if (_device == null) throw new InvalidOperationException("No render endpoint was supplied.");
         var capture = new TimestampedWasapiCapture(_device, loopback: true);
         if (capture.WaveFormat.Channels is < 1 or > 2)
@@ -52,7 +53,7 @@ internal sealed class RenderReferenceCapturer : IDisposable
 
     internal void ProcessPacket(WasapiCapturePacket packet)
     {
-        if (_disposed || packet.BytesRecorded <= 0) return;
+        if (IsDisposed || packet.BytesRecorded <= 0) return;
         int sampleCount = ConvertToFloat(packet.Buffer, packet.BytesRecorded, packet.Format);
         int sourceChannels = packet.Format.Channels;
         int sourceFrames = sourceChannels <= 0 ? 0 : sampleCount / sourceChannels;
@@ -182,7 +183,7 @@ internal sealed class RenderReferenceCapturer : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
-        if (_disposed) return;
+        if (IsDisposed) return;
         string message = e.Exception?.Message ?? "render loopback stopped";
         Serilog.Log.Warning(e.Exception, "Render reference capture stopped Device={Device}", _channel.DeviceName);
         CaptureStopped?.Invoke(this, message);
@@ -190,8 +191,7 @@ internal sealed class RenderReferenceCapturer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         var capture = Interlocked.Exchange(ref _capture, null);
         if (capture != null)
         {

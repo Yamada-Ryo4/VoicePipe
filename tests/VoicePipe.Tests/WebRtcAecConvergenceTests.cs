@@ -333,6 +333,115 @@ public class WebRtcAecConvergenceTests
             $"Near-end speech should be preserved (>= -6 dB), got {retentionDb:F2} dB");
     }
 
+    private sealed class SingleFrameReferenceProvider : IAecReferenceProvider
+    {
+        public int ChannelCount => 2;
+        public float[]? NextFrame { get; set; }
+        public bool TryReadFrame(float[] interleaved, int frameSize)
+        {
+            if (NextFrame == null) return false;
+            Array.Copy(NextFrame, interleaved, frameSize * 2);
+            NextFrame = null;
+            return true;
+        }
+    }
+
+    private sealed class PassThroughDenoiser : IAudioFrameDenoiser
+    {
+        public bool Available => true;
+        public void ProcessFrame(float[] input, float[] output) => Array.Copy(input, output, FrameSize);
+        public void Reset() { }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// 耳机/低电平麦克风（-55 dBFS）遇到闲置播放设备持续 -45 dBFS 底噪时，冷启动不应被 AEC3 盲压至舒适噪声底限；
+    /// 一旦出现真实外放回声（-18 dBFS），门限必须 0 ms 放行并正常消除回声（ERLE >= 12 dB）。
+    /// </summary>
+    [Fact]
+    public void QuietHeadsetMic_WithIdleFloorReference_IsNotSuppressedAndRealEchoStillCancels()
+    {
+        using var aec = new WebRtcAecProcessor();
+        Assert.True(aec.Available);
+        var provider = new SingleFrameReferenceProvider();
+        using var processor = new MicrophoneFrameProcessor(new PassThroughDenoiser(), aec)
+        {
+            ReferenceProvider = provider,
+            EchoCancellationEnabled = true,
+            DenoiseEnabled = false
+        };
+
+        var random = new Random(0x707);
+        var reference = new float[FrameSize * 2];
+        var micStereo = new float[FrameSize * 2];
+        float idleRefAmp = MathF.Pow(10f, -45f / 20f);
+        float micAmp = MathF.Pow(10f, -55f / 20f);
+
+        // Phase 1: 6 seconds of -45 dBFS idle floor on reference + uncorrelated -55 dBFS headset speech
+        double micEnergy = 0, outEnergy = 0;
+        for (int f = 0; f < 600; f++)
+        {
+            float env = (f % 200 < 50) ? 1.0f : 0.02f;
+            for (int i = 0; i < FrameSize; i++)
+            {
+                double t = (f * FrameSize + i) / (double)SampleRate;
+                float r = ((float)random.NextDouble() * 2f - 1f) * 1.5f * idleRefAmp;
+                reference[i * 2] = r;
+                reference[i * 2 + 1] = r;
+
+                float m = (float)((Math.Sin(2 * Math.PI * 180 * t)
+                    + 0.7 * Math.Sin(2 * Math.PI * 440 * t)
+                    + 0.5 * Math.Sin(2 * Math.PI * 980 * t)
+                    + 0.3 * (random.NextDouble() * 2 - 1)) * 0.85 * micAmp * env);
+                micStereo[i * 2] = m;
+                micStereo[i * 2 + 1] = m;
+            }
+            provider.NextFrame = reference;
+            var pkt = processor.ProcessPacket(micStereo, micStereo.Length);
+            Assert.Equal(micStereo.Length, pkt.Count);
+            for (int i = 0; i < FrameSize; i++)
+            {
+                micEnergy += micStereo[i * 2] * micStereo[i * 2];
+                outEnergy += pkt.Samples[i * 2] * pkt.Samples[i * 2];
+            }
+        }
+        double coldAttenuationDb = 10d * Math.Log10(micEnergy / Math.Max(outEnergy, 1e-20));
+        Assert.True(coldAttenuationDb <= 2.5d,
+            $"Quiet headset mic must not be blindly suppressed by -45 dBFS idle reference, got {coldAttenuationDb:F2} dB");
+
+        // Phase 2: Real speaker audio (-18 dBFS) starts with 20 ms echo (0.35 gain) -> gate opens immediately and cancels echo
+        var echoDelay = new float[960];
+        int echoPos = 0;
+        double echoInEnergy = 0, echoOutEnergy = 0;
+        for (int f = 0; f < 400; f++)
+        {
+            for (int i = 0; i < FrameSize; i++)
+            {
+                float r = ((float)random.NextDouble() * 2f - 1f) * 0.22f;
+                reference[i * 2] = r;
+                reference[i * 2 + 1] = r;
+                float e = echoDelay[echoPos] * 0.35f;
+                echoDelay[echoPos] = r;
+                echoPos = (echoPos + 1) % echoDelay.Length;
+                micStereo[i * 2] = e;
+                micStereo[i * 2 + 1] = e;
+            }
+            provider.NextFrame = reference;
+            var pkt = processor.ProcessPacket(micStereo, micStereo.Length);
+            if (f >= 200)
+            {
+                for (int i = 0; i < FrameSize; i++)
+                {
+                    echoInEnergy += micStereo[i * 2] * micStereo[i * 2];
+                    echoOutEnergy += pkt.Samples[i * 2] * pkt.Samples[i * 2];
+                }
+            }
+        }
+        double realEchoErleDb = 10d * Math.Log10(echoInEnergy / Math.Max(echoOutEnergy, 1e-20));
+        Assert.True(realEchoErleDb >= 12.0d,
+            $"Real speaker echo must still be strongly cancelled after idle gate opens, got {realEchoErleDb:F2} dB ERLE");
+    }
+
     private static void FillDelayedEchoFrame(
         Random random,
         float[] reference,

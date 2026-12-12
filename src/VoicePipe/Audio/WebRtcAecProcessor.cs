@@ -50,7 +50,8 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
     private readonly IntPtr[] _stereoRenderPlanar = new IntPtr[2];
     private readonly IntPtr[] _micPlanar = new IntPtr[1];
     private readonly IntPtr[] _outPlanar = new IntPtr[1];
-    private int _configuredChannels = 1;
+    // 生产环境参考源（SystemRenderReferenceManager）固定为立体声；默认初始化为 2 声道可避免首帧在音频线程二次重建。
+    private int _configuredChannels = 2;
     private int _estimatedDelayMs;
     private bool _externalDelayConfigured;
     private bool _disposed;
@@ -100,7 +101,7 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
         {
             if (!Available || _disposed || referenceChannels is < 1 or > 2 || referenceInterleaved.Length < FrameSize * referenceChannels)
             {
-                Array.Copy(microphone, output, FrameSize);
+                CopySanitized(microphone, output);
                 return;
             }
             ProcessRenderFrame(referenceInterleaved, referenceChannels);
@@ -121,8 +122,8 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
             {
                 for (int i = 0; i < FrameSize; i++)
                 {
-                    _leftFloat[i] = referenceInterleaved[i * referenceChannels];
-                    _rightFloat[i] = referenceChannels == 2 ? referenceInterleaved[i * 2 + 1] : 0f;
+                    _leftFloat[i] = SanitizeSample(referenceInterleaved[i * referenceChannels]);
+                    _rightFloat[i] = referenceChannels == 2 ? SanitizeSample(referenceInterleaved[i * 2 + 1]) : 0f;
                 }
                 fixed (float* left = _leftFloat)
                 fixed (float* right = _rightFloat)
@@ -147,12 +148,12 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
         {
             if (_disposed || !Available)
             {
-                Array.Copy(microphone, output, FrameSize);
+                CopySanitized(microphone, output);
                 return;
             }
             try
             {
-                Array.Copy(microphone, _micFloat, FrameSize);
+                CopySanitized(microphone, _micFloat);
                 fixed (float* mic = _micFloat)
                 fixed (float* result = _outFloat)
                 {
@@ -162,12 +163,18 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
                         webrtc_apm_set_stream_delay_ms(_apm, _estimatedDelayMs);
                     ThrowOnApmError(webrtc_apm_process_stream(_apm, _micPlanar, _captureConfig, _captureConfig, _outPlanar), "capture stream");
                 }
-                Array.Copy(_outFloat, output, FrameSize);
+                for (int i = 0; i < FrameSize; i++)
+                {
+                    float s = _outFloat[i];
+                    if (!float.IsFinite(s))
+                        throw new InvalidOperationException($"WebRTC capture stream produced non-finite sample at index {i}");
+                    output[i] = Math.Clamp(s, -1f, 1f);
+                }
             }
             catch (Exception ex)
             {
                 FailLocked(ex);
-                Array.Copy(microphone, output, FrameSize);
+                CopySanitized(microphone, output);
             }
         }
     }
@@ -244,6 +251,14 @@ internal sealed class WebRtcAecProcessor : IStreamingAudioEchoCanceller
     {
         try { return readNativeDelay(); }
         catch { return fallbackDelay; }
+    }
+
+    private static float SanitizeSample(float s) => float.IsFinite(s) ? Math.Clamp(s, -1f, 1f) : 0f;
+
+    private static void CopySanitized(float[] source, float[] destination)
+    {
+        for (int i = 0; i < FrameSize; i++)
+            destination[i] = SanitizeSample(source[i]);
     }
 
     private static void ValidateCapture(float[] microphone, float[] output)

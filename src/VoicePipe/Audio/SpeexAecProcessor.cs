@@ -42,11 +42,11 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
     private const int FilterLength = 9600;
     private const int SpeexEchoSetSamplingRate = 24;
 
-    [DllImport(Lib)] private static extern IntPtr speex_echo_state_init_mc(int frameSize, int filterLength, int micChannels, int speakerChannels);
-    [DllImport(Lib)] private static extern void speex_echo_state_destroy(IntPtr state);
-    [DllImport(Lib)] private static extern void speex_echo_state_reset(IntPtr state);
-    [DllImport(Lib)] private static extern unsafe void speex_echo_cancellation(IntPtr state, short* rec, short* play, short* output);
-    [DllImport(Lib)] private static extern unsafe int speex_echo_ctl(IntPtr state, int request, int* value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr speex_echo_state_init_mc(int frameSize, int filterLength, int micChannels, int speakerChannels);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void speex_echo_state_destroy(IntPtr state);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void speex_echo_state_reset(IntPtr state);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern unsafe void speex_echo_cancellation(IntPtr state, short* rec, short* play, short* output);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern unsafe int speex_echo_ctl(IntPtr state, int request, int* value);
 
     private readonly object _stateLock = new();
     private readonly short[] _mic = new short[FrameSize];
@@ -54,31 +54,42 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
     private short[] _reference = new short[FrameSize];
     private IntPtr _state;
     private bool _disposed;
+    private volatile bool _available;
 
-    public bool Available { get; private set; }
+    public bool Available => _available;
     public int ReferenceChannels { get; private set; }
 
     public SpeexAecProcessor()
     {
+        IntPtr probeHandle = IntPtr.Zero;
         try
         {
-            NativeLibrary.Load("speexdsp.dll");
-            Available = true;
+            probeHandle = NativeLibrary.Load("speexdsp.dll");
+            _available = true;
             Serilog.Log.Information("SpeexAecProcessor: SpeexDSP 原生库可用");
         }
         catch (Exception ex)
         {
-            Available = false;
+            _available = false;
             Serilog.Log.Warning(ex, "SpeexAecProcessor: 原生库加载失败，AEC 将旁路");
+        }
+        finally
+        {
+            if (probeHandle != IntPtr.Zero)
+            {
+                try { NativeLibrary.Free(probeHandle); } catch { }
+            }
         }
     }
 
     public void Configure(int referenceChannels)
     {
         referenceChannels = Math.Max(0, referenceChannels);
+        Exception? initError = null;
+        bool configured = false;
         lock (_stateLock)
         {
-            if (_disposed || !Available || referenceChannels == ReferenceChannels && _state != IntPtr.Zero) return;
+            if (_disposed || !_available || referenceChannels == ReferenceChannels && _state != IntPtr.Zero) return;
             DestroyStateLocked();
             ReferenceChannels = referenceChannels;
             if (referenceChannels == 0) return;
@@ -95,15 +106,20 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
                 }
                 int needed = FrameSize * referenceChannels;
                 if (_reference.Length < needed) _reference = new short[needed];
-                Serilog.Log.Information("SpeexAecProcessor: AEC 配置完成 ReferenceChannels={Channels}", referenceChannels);
+                configured = true;
             }
             catch (Exception ex)
             {
                 DestroyStateLocked();
-                Available = false;
-                Serilog.Log.Error(ex, "SpeexAecProcessor: AEC 初始化失败，已旁路");
+                _available = false;
+                ReferenceChannels = 0;
+                initError = ex;
             }
         }
+        if (configured)
+            Serilog.Log.Information("SpeexAecProcessor: AEC 配置完成 ReferenceChannels={Channels}", referenceChannels);
+        else if (initError != null)
+            ThreadPool.QueueUserWorkItem(_ => Serilog.Log.Error(initError, "SpeexAecProcessor: AEC 初始化失败，已旁路"));
     }
 
     public unsafe void ProcessFrame(float[] microphone, float[] referenceInterleaved, int referenceChannels, float[] output)
@@ -111,17 +127,18 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
         if (microphone.Length < FrameSize || output.Length < FrameSize)
             throw new ArgumentException("AEC microphone buffers must contain at least 480 samples.");
 
-        if (!Available || _disposed || referenceChannels <= 0 || referenceInterleaved.Length < FrameSize * referenceChannels)
+        if (!_available || _disposed || referenceChannels <= 0 || referenceInterleaved.Length < FrameSize * referenceChannels)
         {
-            Array.Copy(microphone, output, FrameSize);
+            CopySanitized(microphone, output);
             return;
         }
 
+        Exception? processError = null;
         lock (_stateLock)
         {
-            if (_disposed || _state == IntPtr.Zero || referenceChannels != ReferenceChannels)
+            if (_disposed || !_available || _state == IntPtr.Zero || referenceChannels != ReferenceChannels)
             {
-                Array.Copy(microphone, output, FrameSize);
+                CopySanitized(microphone, output);
                 return;
             }
 
@@ -140,15 +157,32 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
             }
             catch (Exception ex)
             {
-                Available = false;
-                Array.Copy(microphone, output, FrameSize);
-                Serilog.Log.Error(ex, "SpeexAecProcessor: 处理异常，AEC 已自动旁路");
+                _available = false;
+                DestroyStateLocked();
+                ReferenceChannels = 0;
+                CopySanitized(microphone, output);
+                processError = ex;
             }
+        }
+        if (processError != null)
+            ThreadPool.QueueUserWorkItem(_ => Serilog.Log.Error(processError, "SpeexAecProcessor: 处理异常，AEC 已自动旁路"));
+    }
+
+    private static void CopySanitized(float[] source, float[] destination)
+    {
+        for (int i = 0; i < FrameSize; i++)
+        {
+            float s = source[i];
+            destination[i] = float.IsFinite(s) ? Math.Clamp(s, -1f, 1f) : 0f;
         }
     }
 
     private static short FloatToInt16(float sample)
-        => (short)Math.Clamp((int)MathF.Round(sample * 32767f), short.MinValue, short.MaxValue);
+    {
+        if (!float.IsFinite(sample)) return 0;
+        float clamped = Math.Clamp(sample, -1f, 1f);
+        return (short)Math.Clamp((int)MathF.Round(clamped * 32767f), short.MinValue, short.MaxValue);
+    }
 
     public void Reset()
     {
@@ -177,7 +211,7 @@ internal sealed class SpeexAecProcessor : IAudioFrameEchoCanceller
             if (_disposed) return;
             _disposed = true;
             DestroyStateLocked();
-            Available = false;
+            _available = false;
             ReferenceChannels = 0;
         }
     }

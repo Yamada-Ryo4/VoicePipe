@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -66,8 +67,11 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
     private Thread? _captureThread;
     private CancellationTokenSource? _cts;
     private TaskCompletionSource? _startupCompletion;
-    private bool _disposed;
+    private int _disposed;
+    private volatile bool _isStreaming;
+    private volatile bool _selfStopRequested;
     private const int StartupTimeoutMilliseconds = 10_000;
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public ProcessLoopbackCaptureMode CaptureMode { get; }
 
@@ -106,25 +110,30 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
     /// </summary>
     public event EventHandler<string>? CaptureFailed;
 
+    public bool IsAlive => !IsDisposed && _isStreaming && Volatile.Read(ref _captureThread) is { IsAlive: true } && _retryTracker.CanRetry;
+
     public WaveFormat OutputFormat { get; } =
         WaveFormat.CreateIeeeFloatWaveFormat(AudioFormat.SampleRate, AudioFormat.Channels);
 
     public async Task StartAsync(int targetPid)
     {
         await StopAsync().ConfigureAwait(false);
-        if (_disposed) throw new ObjectDisposedException(nameof(LoopbackCapturer));
+        if (IsDisposed) throw new ObjectDisposedException(nameof(LoopbackCapturer));
+        _selfStopRequested = false;
+        _isStreaming = false;
         _cts = new CancellationTokenSource();
         _retryTracker.RecordPacketDelivered();
         var token = _cts.Token;
         var startupCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _startupCompletion = startupCompletion;
 
-        _captureThread = new Thread(() => CaptureLoopWithRetry(targetPid, CaptureMode, token, startupCompletion))
+        var thread = new Thread(() => CaptureLoopWithRetry(targetPid, CaptureMode, token, startupCompletion))
         {
             IsBackground = true,
             Name = $"LoopbackCapture-{CaptureMode}-PID{targetPid}"
         };
-        _captureThread.Start();
+        Volatile.Write(ref _captureThread, thread);
+        thread.Start();
         try
         {
             await startupCompletion.Task.WaitAsync(TimeSpan.FromMilliseconds(StartupTimeoutMilliseconds)).ConfigureAwait(false);
@@ -140,37 +149,57 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
     /// <summary>Retries transient startup failures, but reports actual Initialize/Start completion to the owner.</summary>
     private void CaptureLoopWithRetry(int pid, ProcessLoopbackCaptureMode captureMode, CancellationToken token, TaskCompletionSource startupCompletion)
     {
-        while (!token.IsCancellationRequested && _retryTracker.CanRetry)
+        try
         {
-            try
+            while (!token.IsCancellationRequested && _retryTracker.CanRetry)
             {
-                CaptureLoop(pid, captureMode, token, startupCompletion);
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                startupCompletion.TrySetCanceled(token);
-                return;
-            }
-            catch (Exception ex)
-            {
-                int failures = _retryTracker.RecordFailure();
-                int delaySeconds = Math.Min((int)Math.Pow(2, failures - 1), MaxBackoffSeconds);
-                Serilog.Log.Warning(ex, "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次），{D}s 后重试 PID={Pid}", failures, MaxRetries, delaySeconds, pid);
-                if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(delaySeconds)))
+                try
+                {
+                    CaptureLoop(pid, captureMode, token, startupCompletion);
+                    return;
+                }
+                catch (OperationCanceledException)
                 {
                     startupCompletion.TrySetCanceled(token);
                     return;
                 }
+                catch (Exception ex)
+                {
+                    int failures = _retryTracker.RecordFailure();
+                    if (!_retryTracker.CanRetry)
+                    {
+                        Serilog.Log.Warning(ex, "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次，重试耗尽）PID={Pid}", failures, MaxRetries, pid);
+                        break;
+                    }
+                    int delaySeconds = Math.Min((int)Math.Pow(2, failures - 1), MaxBackoffSeconds);
+                    Serilog.Log.Warning(ex, "LoopbackCapturer: 捕获失败（第 {N}/{Max} 次），{D}s 后重试 PID={Pid}", failures, MaxRetries, delaySeconds, pid);
+                    if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(delaySeconds)))
+                    {
+                        startupCompletion.TrySetCanceled(token);
+                        return;
+                    }
+                }
+            }
+
+            if (!token.IsCancellationRequested)
+            {
+                var failure = new InvalidOperationException($"应用音频捕获失败（PID={pid}），已重试 {MaxRetries} 次");
+                startupCompletion.TrySetException(failure);
+                Serilog.Log.Error("LoopbackCapturer: {Msg}", failure.Message);
+                CaptureFailed?.Invoke(this, failure.Message);
             }
         }
-
-        if (!token.IsCancellationRequested)
+        finally
         {
-            var failure = new InvalidOperationException($"应用音频捕获失败（PID={pid}），已重试 {MaxRetries} 次");
-            startupCompletion.TrySetException(failure);
-            Serilog.Log.Error("LoopbackCapturer: {Msg}", failure.Message);
-            CaptureFailed?.Invoke(this, failure.Message);
+            _isStreaming = false;
+            if (_selfStopRequested)
+            {
+                var self = Thread.CurrentThread;
+                if (ReferenceEquals(Volatile.Read(ref _captureThread), self))
+                    Volatile.Write(ref _captureThread, null);
+                var cts = Interlocked.Exchange(ref _cts, null);
+                try { cts?.Dispose(); } catch { }
+            }
         }
     }
 
@@ -214,16 +243,21 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
 
             if (hresult < 0) Marshal.ThrowExceptionForHR(hresult);
 
-            // 获取 IAudioCaptureClient — 必须在 finally 中释放！
+            // 获取 IAudioCaptureClient — 必须检查 HRESULT 且在 finally 中释放！
             var captureGuid = typeof(IAudioCaptureClient).GUID;
-            audioClient.GetService(ref captureGuid, out object captureObj);
-            captureClient = (IAudioCaptureClient)captureObj;
+            int serviceHr = audioClient.GetService(ref captureGuid, out object captureObj);
+            if (serviceHr < 0) Marshal.ThrowExceptionForHR(serviceHr);
+            captureClient = captureObj as IAudioCaptureClient
+                ?? throw new InvalidOperationException("IAudioCaptureClient service unavailable.");
 
-            // 创建事件句柄
+            // 创建事件句柄并校验非空
             eventHandle = CreateEventW(IntPtr.Zero, false, false, null);
+            if (eventHandle == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateEventW failed for loopback capture.");
             audioClient.SetEventHandle(eventHandle);
             audioClient.Start();
             started = true;
+            _isStreaming = true;
             startupCompletion.TrySetResult();
 
             Serilog.Log.Information("LoopbackCapturer: WASAPI 流已启动");
@@ -256,47 +290,59 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
                     bool hasDiscontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                     bool hasTimestampError = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0;
 
-                    // ★ 暂停状态：仍需 ReleaseBuffer 排空 WASAPI 缓冲（否则缓冲满会报错），
-                    // 但跳过内存拷贝和事件触发，避免空转开销。
-                    if (_paused)
+                    bool paused = _paused;
+                    float[]? samples = null;
+                    int sampleCount = 0;
+                    bool copyThrew = true;
+                    try
                     {
-                        hr = captureClient.ReleaseBuffer(numFrames);
-                        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                        if (!paused)
+                        {
+                            sampleCount = checked((int)(numFrames * 2)); // 2ch
+
+                            // ★ 复用缓冲区，按需扩容，避免每包 new float[]
+                            if (_sampleBuffer.Length < sampleCount)
+                                _sampleBuffer = new float[sampleCount];
+                            samples = _sampleBuffer;
+
+                            if (!isSilent && dataPtr != IntPtr.Zero)
+                            {
+                                // 直接从非托管内存复制 float32 PCM
+                                fixed (float* dest = samples)
+                                {
+                                    Buffer.MemoryCopy(
+                                        (void*)dataPtr,
+                                        dest,
+                                        (long)sampleCount * 4,
+                                        (long)sampleCount * 4);
+                                }
+                            }
+                            else
+                            {
+                                // 静音包：清零有效区间（复用缓冲可能残留上一包数据）
+                                Array.Clear(samples, 0, sampleCount);
+                            }
+                        }
+                        copyThrew = false;
+                    }
+                    finally
+                    {
+                        int releaseHr = captureClient.ReleaseBuffer(numFrames);
+                        if (!copyThrew && releaseHr < 0) Marshal.ThrowExceptionForHR(releaseHr);
+                    }
+
+                    // ★ 暂停状态：排空 WASAPI 缓冲并同步清零连续失败计数，防止缓存非活跃源偶发抖动累积耗尽重试预算。
+                    if (paused)
+                    {
+                        _retryTracker.RecordPacketDelivered();
                         hr = captureClient.GetNextPacketSize(out packetSize);
                         if (hr < 0) Marshal.ThrowExceptionForHR(hr);
                         continue;
                     }
 
-                    int sampleCount = (int)(numFrames * 2); // 2ch
-
-                    // ★ 复用缓冲区，按需扩容，避免每包 new float[]
-                    if (_sampleBuffer.Length < sampleCount)
-                        _sampleBuffer = new float[sampleCount];
-                    var samples = _sampleBuffer;
-
-                    if (!isSilent && dataPtr != IntPtr.Zero)
-                    {
-                        // 直接从非托管内存复制 float32 PCM
-                        fixed (float* dest = samples)
-                        {
-                            Buffer.MemoryCopy(
-                                (void*)dataPtr,
-                                dest,
-                                sampleCount * 4,
-                                sampleCount * 4);
-                        }
-                    }
-                    else
-                    {
-                        // 静音包：清零有效区间（复用缓冲可能残留上一包数据）
-                        Array.Clear(samples, 0, sampleCount);
-                    }
-
-                    hr = captureClient.ReleaseBuffer(numFrames);
-                    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
                     // 携带有效样本数、packet 首帧位置和 100ns QPC，消费方可检测断流并建立时序对齐。
                     SamplesAvailable?.Invoke(this, new LoopbackCapturePacket(
-                        samples,
+                        samples!,
                         sampleCount,
                         devicePos,
                         qpcPos,
@@ -311,6 +357,7 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
         }
         finally
         {
+            _isStreaming = false;
             // ★ 必须按正确顺序释放所有 COM 对象，否则 Windows 认为旧会话仍活着
             // 顺序：Stop → 释放 CaptureClient → 释放 AudioClient → 关闭事件
             if (started)
@@ -407,23 +454,26 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
 
     public Task StopAsync()
     {
-        var cts = _cts;
-        var thread = _captureThread;
+        var cts = Volatile.Read(ref _cts);
+        var thread = Volatile.Read(ref _captureThread);
+        if (thread == Thread.CurrentThread)
+        {
+            _selfStopRequested = true;
+            try { cts?.Cancel(); } catch { }
+            return Task.CompletedTask;
+        }
         try { cts?.Cancel(); } catch { }
         if (thread == null) return Task.CompletedTask;
-        // CaptureFailed is raised on this thread. Joining ourselves would deadlock;
-        // cleanup has already been scheduled by the owning transition in that case.
-        if (thread == Thread.CurrentThread) return Task.CompletedTask;
         // The loop owns all COM clients and releases them in its finally. Do not
         // clear/reuse this session or dispose its CTS until that finally has run.
         return Task.Run(() =>
         {
             thread.Join();
-            if (ReferenceEquals(_captureThread, thread)) _captureThread = null;
-            if (ReferenceEquals(_cts, cts))
+            if (ReferenceEquals(Volatile.Read(ref _captureThread), thread))
+                Volatile.Write(ref _captureThread, null);
+            if (cts != null && ReferenceEquals(Interlocked.CompareExchange(ref _cts, null, cts), cts))
             {
-                _cts = null;
-                try { cts?.Dispose(); } catch { }
+                try { cts.Dispose(); } catch { }
             }
         });
     }
@@ -432,11 +482,8 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
-        {
-            Stop();
-            _disposed = true;
-        }
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Stop();
     }
 
     // ────────────────────────────────────────────────────────
@@ -454,7 +501,7 @@ public class LoopbackCapturer : IAggregateCapturer, IDisposable
         IActivateAudioInterfaceCompletionHandler completionHandler,
         out IActivateAudioInterfaceAsyncOperation activationOperation);
 
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr CreateEventW(
         IntPtr lpEventAttributes, bool bManualReset,
         bool bInitialState, [MarshalAs(UnmanagedType.LPWStr)] string? lpName);

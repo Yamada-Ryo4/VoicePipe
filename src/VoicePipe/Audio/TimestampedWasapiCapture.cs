@@ -21,6 +21,10 @@ internal sealed class TimestampedWasapiCapture : IDisposable
     private AudioClient? _keepaliveClient;
     private AudioRenderClient? _keepaliveRenderClient;
     private int _keepaliveBufferFrames;
+    private int _keepaliveRetryCount;
+    private long _nextKeepaliveRetryTick;
+    private const int MaxKeepaliveRetries = 3;
+    private const long KeepaliveRetryCooldownMs = 5000;
     private readonly object _sync = new();
     private Thread? _captureThread;
     private CancellationTokenSource? _cts;
@@ -28,7 +32,7 @@ internal sealed class TimestampedWasapiCapture : IDisposable
     private EventWaitHandle? _dataReady;
     private byte[] _buffer = Array.Empty<byte>();
     private volatile bool _started;
-    private bool _stopRequested;
+    private volatile bool _stopRequested;
     private bool _disposed;
     private bool _nativeDisposed;
     private bool _everStarted;
@@ -38,7 +42,15 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         _device = device;
         _audioClient = device.AudioClient;
         _loopback = loopback;
-        WaveFormat = _audioClient.MixFormat.AsStandardWaveFormat();
+        try
+        {
+            WaveFormat = _audioClient.MixFormat.AsStandardWaveFormat();
+        }
+        catch
+        {
+            try { _audioClient.Dispose(); } catch { }
+            throw;
+        }
     }
 
     internal WaveFormat WaveFormat { get; }
@@ -90,7 +102,7 @@ internal sealed class TimestampedWasapiCapture : IDisposable
             _audioClient.Start();
             _started = true;
             var ready = _dataReady ?? throw new InvalidOperationException("Capture event missing");
-            int waitMs = _loopback && _keepaliveClient != null
+            int waitMs = _loopback
                 ? (int)LoopbackWaitTimeoutMilliseconds
                 : (int)WaitTimeoutMilliseconds;
             while (!token.IsCancellationRequested)
@@ -99,7 +111,21 @@ internal sealed class TimestampedWasapiCapture : IDisposable
                 // render keepalive stream topped up when no app is playing audio.
                 bool signaled = ready.WaitOne(waitMs);
                 if (token.IsCancellationRequested) break;
-                if (_keepaliveClient != null) TopUpSilentRenderKeepalive();
+                if (_loopback)
+                {
+                    if (_keepaliveClient != null) TopUpSilentRenderKeepalive();
+                    else if (_keepaliveRetryCount < MaxKeepaliveRetries &&
+                             Environment.TickCount64 >= _nextKeepaliveRetryTick)
+                    {
+                        _keepaliveRetryCount++;
+                        _nextKeepaliveRetryTick = Environment.TickCount64 + KeepaliveRetryCooldownMs;
+                        TryStartSilentRenderKeepalive();
+                    }
+                    // Always probe GetNextPacketSize on loopback timeout so lost event signals
+                    // cannot stall AEC reference delivery while audio packets are actually available.
+                    ReadPackets(captureClient, bytesPerFrame, token);
+                    continue;
+                }
                 if (!signaled) continue;
                 ReadPackets(captureClient, bytesPerFrame, token);
             }
@@ -112,7 +138,7 @@ internal sealed class TimestampedWasapiCapture : IDisposable
             StopSilentRenderKeepalive();
             try
             {
-                if (!token.IsCancellationRequested && !_stopRequested)
+                if (ShouldRaiseRecordingStopped(token.IsCancellationRequested || _stopRequested))
                     RecordingStopped?.Invoke(this, new StoppedEventArgs(error));
             }
             catch (Exception callbackError)
@@ -126,8 +152,8 @@ internal sealed class TimestampedWasapiCapture : IDisposable
                     _captureThread = null;
                     _cts?.Dispose();
                     _cts = null;
-                    _dataReady?.Dispose();
-                    _dataReady = null;
+                    // Keep _dataReady alive while _audioClient is still alive (IAudioClient::SetEventHandle contract);
+                    // DisposeNativeLocked closes it only AFTER _audioClient.Dispose().
                     _stopped?.TrySetResult();
                     if (_disposed) DisposeNativeLocked();
                 }
@@ -168,15 +194,18 @@ internal sealed class TimestampedWasapiCapture : IDisposable
     {
         Thread? thread;
         CancellationTokenSource? cts;
+        EventWaitHandle? ready;
         Task completion;
         lock (_sync)
         {
             _stopRequested = true;
             thread = _captureThread;
             cts = _cts;
+            ready = _dataReady;
             completion = _stopped?.Task ?? Task.CompletedTask;
         }
         try { cts?.Cancel(); } catch { }
+        try { ready?.Set(); } catch { }
         // A callback may stop its own capture. It cannot wait for itself; the thread's
         // finally retains the actual completion ownership for external callers.
         if (thread == Thread.CurrentThread) return Task.CompletedTask;
@@ -231,12 +260,14 @@ internal sealed class TimestampedWasapiCapture : IDisposable
             _keepaliveClient = client;
             _keepaliveRenderClient = renderClient;
             _keepaliveBufferFrames = bufferFrames;
+            _keepaliveRetryCount = 0;
         }
         catch (Exception ex)
         {
             try { renderClient?.Dispose(); } catch { }
             try { client?.Dispose(); } catch { }
-            Serilog.Log.Debug(ex, "TimestampedWasapiCapture: silent loopback keepalive unavailable; continuing without keepalive");
+            _nextKeepaliveRetryTick = Environment.TickCount64 + KeepaliveRetryCooldownMs;
+            Serilog.Log.Warning(ex, "TimestampedWasapiCapture: silent loopback keepalive unavailable; will continue/retry");
         }
     }
 
@@ -254,9 +285,11 @@ internal sealed class TimestampedWasapiCapture : IDisposable
                 renderClient.ReleaseBuffer(available, AudioClientBufferFlags.Silent);
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Serilog.Log.Warning(ex, "TimestampedWasapiCapture: silent loopback keepalive faulted; stopping for recovery");
             StopSilentRenderKeepalive();
+            _nextKeepaliveRetryTick = Environment.TickCount64 + KeepaliveRetryCooldownMs;
         }
     }
 
@@ -272,17 +305,37 @@ internal sealed class TimestampedWasapiCapture : IDisposable
         if (client != null) { try { client.Dispose(); } catch { } }
     }
 
+    internal static void ReleaseNativeResourcesInOrder(
+        Action stopKeepalive,
+        Action disposeCts,
+        Action disposeCaptureClient,
+        Action disposeAudioClient,
+        Action disposeEventHandle)
+    {
+        try { stopKeepalive(); } catch { }
+        try { disposeCts(); } catch { }
+        try { disposeCaptureClient(); } catch { }
+        try { disposeAudioClient(); } catch { }
+        // IAudioClient::SetEventHandle requires the Win32 event handle to remain valid
+        // until AFTER IAudioClient is released.
+        try { disposeEventHandle(); } catch { }
+    }
+
     private void DisposeNativeLocked()
     {
         if (_nativeDisposed) return;
         _nativeDisposed = true;
-        StopSilentRenderKeepalive();
-        _dataReady?.Dispose();
-        _dataReady = null;
-        _cts?.Dispose();
+        var cts = _cts;
         _cts = null;
-        try { _captureClient?.Dispose(); } catch { }
+        var captureClient = _captureClient;
         _captureClient = null;
-        try { _audioClient.Dispose(); } catch { }
+        var dataReady = _dataReady;
+        _dataReady = null;
+        ReleaseNativeResourcesInOrder(
+            StopSilentRenderKeepalive,
+            () => cts?.Dispose(),
+            () => captureClient?.Dispose(),
+            () => _audioClient.Dispose(),
+            () => dataReady?.Dispose());
     }
 }

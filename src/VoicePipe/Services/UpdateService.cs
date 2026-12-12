@@ -30,8 +30,24 @@ public sealed class UpdateService
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     private static readonly object LaunchLock = new();
 
-    private HttpClient _http = CreateClient(MetadataTimeout, null);
-    private HttpClient _downloadHttp = CreateClient(DownloadTimeout, null);
+    private sealed class RefCountedHttpClient
+    {
+        public readonly HttpClient Client;
+        private int _refCount = 1; // 1 for the active slot held by UpdateService
+
+        public RefCountedHttpClient(HttpClient client) => Client = client;
+
+        public void AddRef() => Interlocked.Increment(ref _refCount);
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+                Client.Dispose();
+        }
+    }
+
+    private readonly object _proxyLock = new();
+    private RefCountedHttpClient _downloadClient = new(CreateClient(DownloadTimeout, null));
     private string _proxyMode = "none";
     private string _proxyAddress = "";
 
@@ -51,37 +67,115 @@ public sealed class UpdateService
         return client;
     }
 
+    private static bool TryCreateWebProxy(string rawAddress, string defaultScheme, string[] allowedSchemes, out WebProxy? proxy)
+    {
+        proxy = null;
+        string url = rawAddress.Trim();
+        if (string.IsNullOrEmpty(url)) return true;
+
+        bool hasAllowedScheme = false;
+        foreach (string scheme in allowedSchemes)
+        {
+            if (url.StartsWith(scheme + "://", StringComparison.OrdinalIgnoreCase))
+            {
+                hasAllowedScheme = true;
+                break;
+            }
+        }
+        if (!hasAllowedScheme)
+            url = defaultScheme + "://" + url;
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrWhiteSpace(uri.Host))
+            return false;
+
+        bool schemeOk = false;
+        foreach (string scheme in allowedSchemes)
+        {
+            if (uri.Scheme.Equals(scheme, StringComparison.OrdinalIgnoreCase))
+            {
+                schemeOk = true;
+                break;
+            }
+        }
+        if (!schemeOk) return false;
+
+        try
+        {
+            proxy = new WebProxy(uri);
+            return true;
+        }
+        catch (UriFormatException)
+        {
+            proxy = null;
+            return false;
+        }
+    }
+
     public void ApplyProxySettings(string mode, string address)
     {
-        _proxyMode = mode ?? "none";
-        _proxyAddress = address ?? "";
+        string normalizedMode = string.IsNullOrWhiteSpace(mode) ? "none" : mode.Trim().ToLowerInvariant();
+        string normalizedAddress = address?.Trim() ?? "";
         WebProxy? proxy = null;
-        if (_proxyMode == "http" && !string.IsNullOrWhiteSpace(_proxyAddress))
+
+        if (normalizedMode == "http" && !string.IsNullOrEmpty(normalizedAddress))
         {
-            string url = _proxyAddress.Trim();
-            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                url = "http://" + url;
-            proxy = new WebProxy(url);
+            if (!TryCreateWebProxy(normalizedAddress, "http", new[] { "http", "https" }, out proxy))
+            {
+                Serilog.Log.Warning("UpdateService: invalid HTTP proxy address '{Address}'; falling back to direct connection", normalizedAddress);
+                proxy = null;
+            }
         }
-        else if (_proxyMode == "socks5" && !string.IsNullOrWhiteSpace(_proxyAddress))
+        else if (normalizedMode == "socks5" && !string.IsNullOrEmpty(normalizedAddress))
         {
-            string url = _proxyAddress.Trim();
-            if (!url.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
-                url = "socks5://" + url;
-            proxy = new WebProxy(url);
+            if (!TryCreateWebProxy(normalizedAddress, "socks5", new[] { "socks5", "socks" }, out proxy))
+            {
+                Serilog.Log.Warning("UpdateService: invalid SOCKS5 proxy address '{Address}'; falling back to direct connection", normalizedAddress);
+                proxy = null;
+            }
+        }
+        else if (normalizedMode == "urlprefix" && !string.IsNullOrEmpty(normalizedAddress))
+        {
+            if (!Uri.TryCreate(normalizedAddress.TrimEnd('/') + "/", UriKind.Absolute, out var parsed) ||
+                parsed.Scheme != Uri.UriSchemeHttps)
+            {
+                Serilog.Log.Warning("UpdateService: invalid HTTPS URL prefix proxy '{Address}'; falling back to direct connection", normalizedAddress);
+            }
         }
 
-        _http.Dispose();
-        _downloadHttp.Dispose();
-        _http = CreateClient(MetadataTimeout, proxy);
-        _downloadHttp = CreateClient(DownloadTimeout, proxy);
+        var replacement = new RefCountedHttpClient(CreateClient(DownloadTimeout, proxy));
+        RefCountedHttpClient previous;
+        lock (_proxyLock)
+        {
+            _proxyMode = normalizedMode;
+            _proxyAddress = normalizedAddress;
+            previous = _downloadClient;
+            _downloadClient = replacement;
+        }
+        previous.Release();
+    }
+
+    private RefCountedHttpClient AcquireDownloadClient()
+    {
+        lock (_proxyLock)
+        {
+            var current = _downloadClient;
+            current.AddRef();
+            return current;
+        }
     }
 
     private bool TryGetUrlPrefix(out Uri prefix)
     {
         prefix = null!;
-        if (_proxyMode != "urlprefix") return false;
-        if (!Uri.TryCreate(_proxyAddress.TrimEnd('/') + "/", UriKind.Absolute, out var parsed)) return false;
+        string mode;
+        string address;
+        lock (_proxyLock)
+        {
+            mode = _proxyMode;
+            address = _proxyAddress;
+        }
+        if (mode != "urlprefix") return false;
+        if (!Uri.TryCreate(address.TrimEnd('/') + "/", UriKind.Absolute, out var parsed)) return false;
         if (parsed.Scheme != Uri.UriSchemeHttps) return false;
         prefix = parsed;
         return true;
@@ -186,11 +280,12 @@ public sealed class UpdateService
         string staging = Path.Combine(directory, SetupAssetName + ".download");
         string destination = Path.Combine(directory, SetupAssetName);
         bool verified = false;
+        var downloadClient = AcquireDownloadClient();
         try
         {
             using var timeout = new CancellationTokenSource(DownloadTimeout);
             Directory.CreateDirectory(directory);
-            using var response = await GetFollowingAllowedRedirectsAsync(current, timeout.Token);
+            using var response = await GetFollowingAllowedRedirectsAsync(downloadClient.Client, current, timeout.Token);
             response.EnsureSuccessStatusCode();
             if (!IsAllowedInstallerSize(response.Content.Headers.ContentLength))
                 return FailDownload("Installer size is invalid or exceeds the download limit.");
@@ -232,6 +327,7 @@ public sealed class UpdateService
         }
         finally
         {
+            downloadClient.Release();
             if (!verified)
             {
                 try { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
@@ -240,12 +336,12 @@ public sealed class UpdateService
         }
     }
 
-    private async Task<HttpResponseMessage> GetFollowingAllowedRedirectsAsync(Uri initial, CancellationToken cancellationToken)
+    private static async Task<HttpResponseMessage> GetFollowingAllowedRedirectsAsync(HttpClient client, Uri initial, CancellationToken cancellationToken)
     {
         Uri current = initial;
         for (int redirects = 0; redirects < 4; redirects++)
         {
-            var response = await _downloadHttp.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            var response = await client.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             int statusCode = (int)response.StatusCode;
             if (statusCode < 300 || statusCode >= 400) return response;
             Uri? target = response.Headers.Location;

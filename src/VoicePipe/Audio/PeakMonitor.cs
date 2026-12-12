@@ -31,6 +31,11 @@ public static class PeakMonitor
     //   列表按名去重后用根进程 PID 显示，但出声的常是子进程，故 UI 按名字查这个表才显示得出音量。
     public static ConcurrentDictionary<string, float> ProcessPeaksByName { get; } = new(StringComparer.OrdinalIgnoreCase);
     private static volatile bool _isRunning;
+    private static readonly object _lifecycleSync = new();
+    private static int _runGeneration;
+    private static CancellationTokenSource? _loopCts;
+    private static readonly List<Task> _inflightLoopTasks = new();
+    internal static Func<int, CancellationToken, Task>? CustomLoopForTesting;
 
     // ── 麦克风监听策略控制 ──
     // 当前选中的麦克风（平时只监听它）
@@ -56,20 +61,12 @@ public static class PeakMonitor
     //   没必要每轮（15fps）都 RefreshSessions + 重新枚举全部 session。
     //   节流到约 1s Refresh 一次，峰值数值（MasterPeakValue）仍每轮实时读，动态音量条不受影响。
     //   新启动的 app 最多晚 1s 出现在音量条上（列表本身在 ViewModel 里就是 2s 刷一次，更慢，无感知）。
-    private static long _lastRefreshTick;
     private const int RefreshIntervalMs = 1000;
-
-    // ★ 复用临时集合，避免每轮（15fps）分配 HashSet + Dictionary（审查 P2，GC 热点）。
-    private static readonly HashSet<int> _seenThisRoundReuse = new();
-    private static readonly Dictionary<string, float> _nameRoundReuse = new(StringComparer.OrdinalIgnoreCase);
 
     // 静默捕获会话：只为唤醒设备硬件 peak meter，数据直接丢弃
     private static readonly ConcurrentDictionary<string, WasapiCapture> _micListeners = new();
 
-    // ★ 缓存的 COM 对象，避免每帧创建/销毁
-    private static MMDeviceEnumerator? _cachedEnumerator;
-    private static MMDevice? _cachedRenderDevice;
-    private static readonly Dictionary<string, MMDevice> _cachedMicDevices = new();
+    // 每代 MonitorLoop 独占本地 COM 缓存与轮询临时集合并在其 finally 中自行释放，彻底消除全局缓存与跨代并发竞态。
 
     // ★ 反射访问 NAudio SessionCollection.audioSessionEnumerator（私有 COM 字段）。
     //   .NET 缓存 FieldInfo，避免每次都做类型查找。
@@ -115,109 +112,170 @@ public static class PeakMonitor
 
     // 默认渲染设备变更检测节流：用 Environment.TickCount64 记录上次检查时间，
     // 约每 1s 比对一次默认设备 ID，避免每帧重取设备对象（保留性能优化意图）。
-    private static long _lastDeviceCheckTick;
     private const int DeviceCheckIntervalMs = 1000;
 
-    // ★ PID→进程名 映射缓存 + 节流。映射几乎不变（进程名从启动到退出不变），
-    //   没必要每轮（15fps）都给全系统进程拍 Toolhelp 快照（几百进程 marshal + 字典分配 = 真实热点）。
-    //   节流到约每 1s 重取一次。注意：峰值数值（MasterPeakValue）仍每轮实时读取，动态音量条不受影响，
-    //   只是新启动 app 的名字最多晚 1s 进表（列表本身在 ViewModel 里就是 2s 刷一次，更慢）。
-    private static Dictionary<int, string>? _cachedPidName;
-    private static long _lastPidNameTick;
+    // ★ PID→进程名 映射缓存 + 节流（每代 MonitorLoop 独立持有，避免 Stop→Start 重叠竞态）。
     private const int PidNameRefreshIntervalMs = 1000;
 
     public static void Start()
     {
-        if (_isRunning) return;
-        _isRunning = true;
-        Task.Run(MonitorLoop);
-    }
-
-    public static void Stop()
-    {
-        _isRunning = false;
-        // 清理所有静默监听
-        foreach (var kvp in _micListeners)
+        lock (_lifecycleSync)
         {
-            try { kvp.Value.StopRecording(); kvp.Value.Dispose(); } catch { }
+            if (_isRunning) return;
+            _isRunning = true;
+            int myGen = Interlocked.Increment(ref _runGeneration);
+            var cts = new CancellationTokenSource();
+            _loopCts = cts;
+            var token = cts.Token;
+            var customLoop = CustomLoopForTesting;
+            Task? startedTask = null;
+            startedTask = Task.Run(async () =>
+            {
+                try
+                {
+                    if (customLoop != null) await customLoop(myGen, token).ConfigureAwait(false);
+                    else await MonitorLoop(myGen, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_lifecycleSync)
+                    {
+                        if (startedTask != null) _inflightLoopTasks.Remove(startedTask);
+                    }
+                    try { cts.Dispose(); } catch { }
+                }
+            });
+            _inflightLoopTasks.Add(startedTask);
         }
-        _micListeners.Clear();
-
-        // 清理缓存的 COM 对象
-        DisposeCachedDevices();
-
-        // ★ 重置 PID→名字 映射缓存，下次 Start 立即重新快照（不复用上次会话的陈旧映射）
-        _cachedPidName = null;
-        _lastPidNameTick = 0;
-        // ★ 重置 RefreshSessions 节流，下次 Start 立即 Refresh 一次
-        _lastRefreshTick = 0;
     }
 
-    private static async Task MonitorLoop()
+    public static void Stop() => _ = StopAsync();
+
+    public static async Task<bool> StopAsync()
     {
-        while (_isRunning)
+        CancellationTokenSource? cts;
+        Task[] tasksToAwait;
+        int stopGen;
+        lock (_lifecycleSync)
+        {
+            _isRunning = false;
+            stopGen = Interlocked.Increment(ref _runGeneration);
+            cts = _loopCts;
+            _loopCts = null;
+            // 保留全部在途循环任务直至真实结束，并发 Stop()/StopAsync() 均等待真实排空。
+            tasksToAwait = _inflightLoopTasks.Count > 0
+                ? _inflightLoopTasks.ToArray()
+                : Array.Empty<Task>();
+        }
+        try { cts?.Cancel(); } catch { }
+
+        bool loopExited = true;
+        if (tasksToAwait.Length > 0)
+        {
+            try { await Task.WhenAll(tasksToAwait).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch { loopExited = false; }
+        }
+
+        // 在 _lifecycleSync 内原子校验状态/代次并摘取监听表，绝不误删并发新 Start() 注册的新一代监听。
+        KeyValuePair<string, WasapiCapture>[] toStop = Array.Empty<KeyValuePair<string, WasapiCapture>>();
+        lock (_lifecycleSync)
+        {
+            if (!_isRunning || Volatile.Read(ref _runGeneration) == stopGen)
+            {
+                toStop = _micListeners.ToArray();
+                foreach (var kvp in toStop)
+                    _micListeners.TryRemove(kvp);
+            }
+        }
+        foreach (var kvp in toStop)
+        {
+            try { kvp.Value.StopRecording(); } catch { }
+            try { kvp.Value.Dispose(); } catch { }
+        }
+        return loopExited;
+    }
+
+    private static async Task MonitorLoop(int myGeneration, CancellationToken token)
+    {
+        MMDeviceEnumerator? cachedEnumerator = null;
+        MMDevice? cachedRenderDevice = null;
+        var cachedMicDevices = new Dictionary<string, MMDevice>();
+        long lastRefreshTick = 0;
+        long lastDeviceCheckTick = 0;
+        Dictionary<int, string>? cachedPidName = null;
+        long lastPidNameTick = 0;
+        var seenThisRound = new HashSet<int>();
+        var nameRound = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+
+        void DisposeLocalMics()
+        {
+            foreach (var kv in cachedMicDevices)
+            {
+                try { kv.Value.Dispose(); } catch { }
+            }
+            cachedMicDevices.Clear();
+        }
+
+        void DisposeLocalDevices()
+        {
+            if (cachedRenderDevice is not null)
+            {
+                try { ReleaseStaleSessionEnumerator(cachedRenderDevice.AudioSessionManager); } catch { }
+            }
+            try { cachedRenderDevice?.Dispose(); } catch { }
+            cachedRenderDevice = null;
+            DisposeLocalMics();
+            try { cachedEnumerator?.Dispose(); } catch { }
+            cachedEnumerator = null;
+        }
+
+        try
+        {
+        while (_isRunning && !token.IsCancellationRequested && Volatile.Read(ref _runGeneration) == myGeneration)
         {
             try
             {
-                // ★ 复用缓存的枚举器
-                _cachedEnumerator ??= new MMDeviceEnumerator();
+                cachedEnumerator ??= new MMDeviceEnumerator();
 
                 // ── App process peaks（一次性枚举，成本低，始终全监听）──
                 try
                 {
-                    // (a) 冷启动/异常重建：首次获取默认渲染设备
-                    _cachedRenderDevice ??= _cachedEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    cachedRenderDevice ??= cachedEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
 
-                    // (b) 节流感知默认设备变更（约每 1s 一次）：复用缓存的枚举器重取默认端点，
-                    //     比对设备 ID——相同则丢弃临时对象；不同则 Dispose 旧设备并切换到新设备。
-                    //     (a) 之后 _cachedRenderDevice 必非 null，故此处直接做节流检查。
                     var nowTick = Environment.TickCount64;
-                    if (nowTick - _lastDeviceCheckTick >= DeviceCheckIntervalMs)
+                    if (nowTick - lastDeviceCheckTick >= DeviceCheckIntervalMs)
                     {
-                        _lastDeviceCheckTick = nowTick;
-                        var fresh = _cachedEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                        if (fresh.ID != _cachedRenderDevice.ID)
+                        lastDeviceCheckTick = nowTick;
+                        var fresh = cachedEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                        if (fresh.ID != cachedRenderDevice.ID)
                         {
-                            try { _cachedRenderDevice.Dispose(); } catch { }
-                            _cachedRenderDevice = fresh; // 切换到新默认设备
+                            try { ReleaseStaleSessionEnumerator(cachedRenderDevice.AudioSessionManager); } catch { }
+                            try { cachedRenderDevice.Dispose(); } catch { }
+                            cachedRenderDevice = fresh;
                         }
                         else
                         {
-                            try { fresh.Dispose(); } catch { } // 未变更，丢弃临时对象
+                            try { fresh.Dispose(); } catch { }
                         }
                     }
 
-                    // (c) ★ 会话枚举刷新（节流到约 1s 一次）+ COM 泄漏修复。
-                    //     NAudio 的 Sessions 只在 RefreshSessions() 时重取快照，缓存设备不刷新就读不到新会话。
-                    //     但会话列表（哪些 app 在发声）变化频率极低，没必要每轮（15fps）都 Refresh。
-                    //     节流到 1s：峰值数值（MasterPeakValue）仍每轮实时读已有快照，动态音量条不受影响。
-                    //     新 app 最多晚 1s 出现（列表本身 2s 刷一次，更慢，无感知）。
-                    //
-                    //     ★★★ COM 内存泄漏修复 ★★★
-                    //     RefreshSessions() 内部每次都 GetSessionEnumerator() 创建新的 COM 枚举器，
-                    //     直接覆盖旧 sessions 字段，从不 ReleaseComObject。15fps × 3600s = 54000 RCW/小时，
-                    //     全部挂在 Windows Audio (audiodg) 进程上，用户实测内存涨到 7GB。
-                    //     这里在 RefreshSessions 之前把旧 sessions.audioSessionEnumerator 释放掉。
                     var nowTickRefresh = Environment.TickCount64;
-                    if (nowTickRefresh - _lastRefreshTick >= RefreshIntervalMs)
+                    if (nowTickRefresh - lastRefreshTick >= RefreshIntervalMs)
                     {
-                        _lastRefreshTick = nowTickRefresh;
-                        ReleaseStaleSessionEnumerator(_cachedRenderDevice.AudioSessionManager);
-                        _cachedRenderDevice.AudioSessionManager.RefreshSessions();
+                        lastRefreshTick = nowTickRefresh;
+                        ReleaseStaleSessionEnumerator(cachedRenderDevice.AudioSessionManager);
+                        cachedRenderDevice.AudioSessionManager.RefreshSessions();
                     }
-                    var sessions = _cachedRenderDevice.AudioSessionManager.Sessions;
-                    // ★ 复用临时集合，避免每轮分配（15fps × 2 个集合 = 每秒 30 次堆分配 = GC 热点）
-                    _seenThisRoundReuse.Clear();
-                    _nameRoundReuse.Clear();
-                    // ★ PID→进程名 映射：节流到约 1s 取一次（快照贵，映射几乎不变）。
-                    //   峰值数值仍每轮实时读，动态音量条不受影响。
+                    var sessions = cachedRenderDevice.AudioSessionManager.Sessions;
+                    seenThisRound.Clear();
+                    nameRound.Clear();
                     var nowTickName = Environment.TickCount64;
-                    if (_cachedPidName == null || nowTickName - _lastPidNameTick >= PidNameRefreshIntervalMs)
+                    if (cachedPidName == null || nowTickName - lastPidNameTick >= PidNameRefreshIntervalMs)
                     {
-                        _cachedPidName = ProcessEnumerator.GetPidNameMap();
-                        _lastPidNameTick = nowTickName;
+                        cachedPidName = ProcessEnumerator.GetPidNameMap();
+                        lastPidNameTick = nowTickName;
                     }
-                    var pidName = _cachedPidName;
+                    var pidName = cachedPidName;
                     for (int i = 0; i < sessions.Count; i++)
                     {
                         var session = sessions[i];
@@ -226,118 +284,118 @@ public static class PeakMonitor
                         var pid = (int)session.GetProcessID;
                         if (pid == 0) continue;
 
-                        // ★ MasterPeakValue 对某些 app（自身提升了流音量）可能 >1.0，
-                        //   直接显示会出现 200%/400% 异常值。钳到 [0,1]。
                         float peak = session.AudioMeterInformation.MasterPeakValue;
                         if (peak < 0f) peak = 0f; else if (peak > 1f) peak = 1f;
 
-                        if (_seenThisRoundReuse.Add(pid))
+                        if (seenThisRound.Add(pid))
                         {
-                            // 本轮首个会话：直接刷新（保证随时间衰减，不会卡在旧的高值）
                             ProcessPeaks[pid] = peak;
                         }
                         else if (ProcessPeaks.TryGetValue(pid, out var cur) && peak > cur)
                         {
-                            // 同进程的后续会话：取较大者（活跃流胜出，避免被静默流覆盖）
                             ProcessPeaks[pid] = peak;
                         }
 
-                        // 按名字聚合（取该名字所有出声 PID 的最大值）
                         if (pidName.TryGetValue(pid, out var nm) && !string.IsNullOrEmpty(nm))
                         {
-                            if (!_nameRoundReuse.TryGetValue(nm, out var nc) || peak > nc)
-                                _nameRoundReuse[nm] = peak;
+                            if (!nameRound.TryGetValue(nm, out var nc) || peak > nc)
+                                nameRound[nm] = peak;
                         }
                         }
                         finally
                         {
-                            // ★ 先手动释放底层 COM 引用（NAudio Dispose 不释放它们），再 Dispose wrapper。
-                            //   AudioSessionControl.Dispose 只取消事件通知，不释放 IAudioSessionControl COM；
-                            //   AudioMeterInformation 不 IDisposable，持有 IAudioMeterInformation COM 也不释放。
-                            //   每个session每轮泄漏这3个COM，一晚累积271MB。这里手动释放清零。
                             ReleaseSessionComObjects(session);
                             session.Dispose();
                         }
                     }
 
-                    // 用本轮结果整体刷新按名字峰值表（移除已消失的名字，避免卡住旧值）
-                    foreach (var kv in _nameRoundReuse) ProcessPeaksByName[kv.Key] = kv.Value;
+                    foreach (var key in ProcessPeaks.Keys.ToList())
+                        if (!seenThisRound.Contains(key)) ProcessPeaks.TryRemove(key, out _);
+                    foreach (var kv in nameRound) ProcessPeaksByName[kv.Key] = kv.Value;
                     foreach (var key in ProcessPeaksByName.Keys.ToList())
-                        if (!_nameRoundReuse.ContainsKey(key)) ProcessPeaksByName.TryRemove(key, out _);
+                        if (!nameRound.ContainsKey(key)) ProcessPeaksByName.TryRemove(key, out _);
                 }
                 catch
                 {
-                    // ★ 异常重建前也释放上一轮的 session enumerator，避免 catch 路径漏掉 COM 回收。
-                    //   （DisposeCachedDevices 已调，但这里是 App 分支的 catch，_cachedRenderDevice 还在）
-                    if (_cachedRenderDevice is not null)
+                    if (cachedRenderDevice is not null)
                     {
-                        try { ReleaseStaleSessionEnumerator(_cachedRenderDevice.AudioSessionManager); } catch { }
+                        try { ReleaseStaleSessionEnumerator(cachedRenderDevice.AudioSessionManager); } catch { }
                     }
-                    try { _cachedRenderDevice?.Dispose(); } catch { }
-                    _cachedRenderDevice = null;
+                    try { cachedRenderDevice?.Dispose(); } catch { }
+                    cachedRenderDevice = null;
                 }
 
                 // ── Mic input peaks ──
                 try
                 {
-                    var micCol = _cachedEnumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+                    var micCol = cachedEnumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
                     var activeIds = new HashSet<string>();
-                    for (int i = 0; i < micCol.Count; i++)
+                    try
                     {
-                        // ★ micCol[i] 每次都 new 一个 MMDevice wrapper（含 IMMDevice COM 引用），
-                        //   只取一次，避免重复创建临时 wrapper 泄漏 COM 引用。
-                        using var dev = micCol[i];
-                        var micId = dev.ID;
-                        activeIds.Add(micId);
-
-                        // ★ 复用缓存的麦克风设备对象
-                        if (!_cachedMicDevices.TryGetValue(micId, out var cachedMic))
+                        for (int i = 0; i < micCol.Count; i++)
                         {
-                            // 缓存未命中：把这枚设备存入缓存，但 dev 在 using 末尾会被 Dispose。
-                            // 解决：从原 collection 重新取一个不 Dispose 的存入缓存。
-                            // NAudio MMDevice 各自持有独立 COM 引用，micCol[i] 每次返回新 wrapper，
-                            // 所以这里再取一个给缓存，dev 那个随 using Dispose 掉。
-                            cachedMic = micCol[i];
-                            _cachedMicDevices[micId] = cachedMic;
-                        }
+                            var dev = micCol[i];
+                            bool transferredToCache = false;
+                            try
+                            {
+                                var micId = dev.ID;
+                                activeIds.Add(micId);
 
-                        // 读取该设备的峰值（读 meter 本身很便宜；无监听且非运行设备会返回 ~0）
-                        MicPeaks[micId] = cachedMic.AudioMeterInformation.MasterPeakValue;
+                                if (!cachedMicDevices.TryGetValue(micId, out var cachedMic))
+                                {
+                                    cachedMic = dev;
+                                    cachedMicDevices[micId] = cachedMic;
+                                    transferredToCache = true;
+                                }
+
+                                MicPeaks[micId] = cachedMic.AudioMeterInformation.MasterPeakValue;
+                            }
+                            finally
+                            {
+                                if (!transferredToCache)
+                                {
+                                    try { dev.Dispose(); } catch { }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseMmDeviceCollection(micCol);
                     }
 
-                    // ★ 释放本轮 MMDeviceCollection 内部的 IMMDeviceCollection COM 引用。
-                    //   EnumerateAudioEndPoints 每轮创建新 collection（不实现 IDisposable），
-                    //   旧 RCW 等 GC 终结 → audiodg 内存增长（v1.2.27 修了 session enumerator 后这是残留泄漏源）。
-                    ReleaseMmDeviceCollection(micCol);
+                    ReconcileMicListeners(activeIds, myGeneration);
 
-                    // ★ 按策略调谐静默监听集合（只开需要的，关掉不需要的）
-                    ReconcileMicListeners(activeIds);
-
-                    // 清理已断开的设备缓存
                     var toRemove = new List<string>();
-                    foreach (var kv in _cachedMicDevices)
+                    foreach (var kv in cachedMicDevices)
                     {
                         if (!activeIds.Contains(kv.Key))
                             toRemove.Add(kv.Key);
                     }
                     foreach (var id in toRemove)
                     {
-                        try { _cachedMicDevices[id].Dispose(); } catch { }
-                        _cachedMicDevices.Remove(id);
+                        try { cachedMicDevices[id].Dispose(); } catch { }
+                        cachedMicDevices.Remove(id);
                         MicPeaks.TryRemove(id, out _);
                     }
                 }
                 catch
                 {
-                    DisposeCachedMics();
+                    DisposeLocalMics();
                 }
             }
             catch
             {
-                DisposeCachedDevices();
+                DisposeLocalDevices();
             }
 
-            await Task.Delay(_pollIntervalMs); // ★ 失焦时由 ViewModel 调大省 CPU
+            try { await Task.Delay(_pollIntervalMs, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+        }
+        }
+        finally
+        {
+            DisposeLocalDevices();
         }
     }
 
@@ -345,11 +403,11 @@ public static class PeakMonitor
     /// 根据当前策略计算「需要静默监听」的麦克风集合，启动缺失的、停止多余的。
     /// 需要监听 = （监听全部 ? 所有 active 设备 : 仅选中设备），且排除正在被管线占用的设备。
     /// </summary>
-    private static void ReconcileMicListeners(HashSet<string> activeIds)
+    private static void ReconcileMicListeners(HashSet<string> activeIds, int loopGeneration)
     {
+        if (Volatile.Read(ref _runGeneration) != loopGeneration) return;
         var running = _runningMicId;
 
-        // 计算目标监听集合
         var desired = new HashSet<string>();
         if (_monitorAllMics)
         {
@@ -360,63 +418,91 @@ public static class PeakMonitor
             var target = _targetMicId;
             if (target != null && activeIds.Contains(target)) desired.Add(target);
         }
-        // 管线运行的麦克风已被 MicCapturer 唤醒，不需要再开静默监听
         if (running != null) desired.Remove(running);
 
-        // 停止不再需要的监听
-        var toStop = new List<string>();
-        foreach (var id in _micListeners.Keys)
+        var toStop = new List<WasapiCapture>();
+        lock (_lifecycleSync)
         {
-            if (!desired.Contains(id)) toStop.Add(id);
-        }
-        foreach (var id in toStop)
-        {
-            if (_micListeners.TryRemove(id, out var cap))
+            if (Volatile.Read(ref _runGeneration) != loopGeneration) return;
+            foreach (var kv in _micListeners.ToArray())
             {
-                try { cap.StopRecording(); cap.Dispose(); } catch { }
+                if (!desired.Contains(kv.Key) && _micListeners.TryRemove(kv))
+                    toStop.Add(kv.Value);
             }
         }
+        foreach (var cap in toStop)
+        {
+            try { cap.StopRecording(); } catch { }
+            try { cap.Dispose(); } catch { }
+        }
 
-        // 启动新增需要的监听
         foreach (var id in desired)
         {
+            if (Volatile.Read(ref _runGeneration) != loopGeneration) return;
             if (!_micListeners.ContainsKey(id))
-                EnsureMicListener(id);
+                EnsureMicListener(id, loopGeneration);
         }
     }
 
-    /// <summary>
-    /// 对指定麦克风开一个静默捕获会话，唤醒其硬件 peak meter，使 AudioMeterInformation 返回真实值。
-    /// 捕获数据直接丢弃。
-    /// </summary>
-    private static void EnsureMicListener(string deviceId)
+    private static void EnsureMicListener(string deviceId, int loopGeneration)
     {
-        if (_micListeners.ContainsKey(deviceId)) return;
+        if (_micListeners.ContainsKey(deviceId) || !_isRunning || Volatile.Read(ref _runGeneration) != loopGeneration) return;
 
+        MMDevice? device = null;
+        WasapiCapture? capture = null;
+        bool registered = false;
         try
         {
-            var enumerator = new MMDeviceEnumerator();
-            var device = enumerator.GetDevice(deviceId);
-            var capture = new WasapiCapture(device)
+            using (var enumerator = new MMDeviceEnumerator())
+            {
+                device = enumerator.GetDevice(deviceId);
+            }
+            capture = new WasapiCapture(device)
             {
                 ShareMode = AudioClientShareMode.Shared
             };
 
-            capture.DataAvailable += (_, _) => { }; // 数据丢弃
-            capture.RecordingStopped += (_, e) =>
+            var boundCapture = capture;
+            var boundDevice = device;
+            capture.DataAvailable += (_, _) => { };
+            capture.RecordingStopped += (_, _) =>
             {
-                _micListeners.TryRemove(deviceId, out var _removed);
+                _micListeners.TryRemove(new KeyValuePair<string, WasapiCapture>(deviceId, boundCapture));
+                try { boundCapture.Dispose(); } catch { }
+                try { boundDevice.Dispose(); } catch { }
+            };
+
+            lock (_lifecycleSync)
+            {
+                if (!_isRunning || Volatile.Read(ref _runGeneration) != loopGeneration) return;
+                if (!_micListeners.TryAdd(deviceId, capture)) return;
+                registered = true;
+            }
+            capture.StartRecording();
+            // 二次代次校验：若 StartRecording() 期间已触发 Stop/新 Start，立刻撤销并停录。
+            if (!_isRunning || Volatile.Read(ref _runGeneration) != loopGeneration)
+            {
+                _micListeners.TryRemove(new KeyValuePair<string, WasapiCapture>(deviceId, capture));
+                try { capture.StopRecording(); } catch { }
                 try { capture.Dispose(); } catch { }
                 try { device.Dispose(); } catch { }
-                try { enumerator.Dispose(); } catch { }
-            };
-            capture.StartRecording();
-
-            _micListeners[deviceId] = capture;
+            }
         }
         catch (Exception ex)
         {
+            if (registered && capture != null)
+                _micListeners.TryRemove(new KeyValuePair<string, WasapiCapture>(deviceId, capture));
             Serilog.Log.Warning(ex, "PeakMonitor: 启动麦克风监听失败 {Id}", deviceId);
+            try { capture?.Dispose(); } catch { }
+            try { device?.Dispose(); } catch { }
+        }
+        finally
+        {
+            if (!registered)
+            {
+                try { capture?.Dispose(); } catch { }
+                try { device?.Dispose(); } catch { }
+            }
         }
     }
 
@@ -500,29 +586,5 @@ public static class PeakMonitor
         {
             // 释放失败不影响主轮询。
         }
-    }
-
-    private static void DisposeCachedDevices()
-    {
-        // ★ 退出/异常重建时释放最后一轮残留的 session enumerator COM 引用，
-        //   避免 Stop 后 audiodg 仍持有引用直到 GC 终结（可能数分钟）。
-        if (_cachedRenderDevice is not null)
-        {
-            try { ReleaseStaleSessionEnumerator(_cachedRenderDevice.AudioSessionManager); } catch { }
-        }
-        try { _cachedRenderDevice?.Dispose(); } catch { }
-        _cachedRenderDevice = null;
-        DisposeCachedMics();
-        try { _cachedEnumerator?.Dispose(); } catch { }
-        _cachedEnumerator = null;
-    }
-
-    private static void DisposeCachedMics()
-    {
-        foreach (var kv in _cachedMicDevices)
-        {
-            try { kv.Value.Dispose(); } catch { }
-        }
-        _cachedMicDevices.Clear();
     }
 }

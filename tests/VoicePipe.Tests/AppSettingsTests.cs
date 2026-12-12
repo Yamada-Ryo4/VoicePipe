@@ -17,8 +17,8 @@ namespace VoicePipe.Tests;
 /// </summary>
 public class AppSettingsTests
 {
-    // ── Field enumeration (legacy coverage + AEC switch) ──
-    private const int FieldCount = 17;
+    // ── Field enumeration (full coverage of persisted AppSettings fields) ──
+    private const int FieldCount = 37;
 
     private static object GetField(AppSettings s, int idx) => idx switch
     {
@@ -39,6 +39,26 @@ public class AppSettingsTests
         14 => s.EchoCancellationEnabled,
         15 => s.AecReferenceDeviceId,
         16 => s.AllowAggregateAecReference,
+        17 => s.DenoiseStrength,
+        18 => s.DenoiseEngineVersion,
+        19 => s.MonitorEnabled,
+        20 => s.MonitorApp,
+        21 => s.MonitorMic,
+        22 => s.MonitorDeviceId,
+        23 => s.MonitorGain,
+        24 => s.StartMinimized,
+        25 => s.ShowSpectrum,
+        26 => s.FirstRunDone,
+        27 => s.AutoCheckUpdate,
+        28 => s.MonitorExpanded,
+        29 => s.NoiseGateExpanded,
+        30 => s.MicPassthrough,
+        31 => s.LastWasRunning,
+        32 => s.LastWasMicPassthrough,
+        33 => s.ProxyMode,
+        34 => s.ProxyHttpAddr,
+        35 => s.ProxySocksAddr,
+        36 => s.ProxyUrlPrefix,
         _ => throw new ArgumentOutOfRangeException(nameof(idx)),
     };
 
@@ -64,6 +84,26 @@ public class AppSettingsTests
             case 14: dst.EchoCancellationEnabled = src.EchoCancellationEnabled; break;
             case 15: dst.AecReferenceDeviceId = src.AecReferenceDeviceId; break;
             case 16: dst.AllowAggregateAecReference = src.AllowAggregateAecReference; break;
+            case 17: dst.DenoiseStrength = src.DenoiseStrength; break;
+            case 18: dst.DenoiseEngineVersion = src.DenoiseEngineVersion; break;
+            case 19: dst.MonitorEnabled = src.MonitorEnabled; break;
+            case 20: dst.MonitorApp = src.MonitorApp; break;
+            case 21: dst.MonitorMic = src.MonitorMic; break;
+            case 22: dst.MonitorDeviceId = src.MonitorDeviceId; break;
+            case 23: dst.MonitorGain = src.MonitorGain; break;
+            case 24: dst.StartMinimized = src.StartMinimized; break;
+            case 25: dst.ShowSpectrum = src.ShowSpectrum; break;
+            case 26: dst.FirstRunDone = src.FirstRunDone; break;
+            case 27: dst.AutoCheckUpdate = src.AutoCheckUpdate; break;
+            case 28: dst.MonitorExpanded = src.MonitorExpanded; break;
+            case 29: dst.NoiseGateExpanded = src.NoiseGateExpanded; break;
+            case 30: dst.MicPassthrough = src.MicPassthrough; break;
+            case 31: dst.LastWasRunning = src.LastWasRunning; break;
+            case 32: dst.LastWasMicPassthrough = src.LastWasMicPassthrough; break;
+            case 33: dst.ProxyMode = src.ProxyMode; break;
+            case 34: dst.ProxyHttpAddr = src.ProxyHttpAddr; break;
+            case 35: dst.ProxySocksAddr = src.ProxySocksAddr; break;
+            case 36: dst.ProxyUrlPrefix = src.ProxyUrlPrefix; break;
             default: throw new ArgumentOutOfRangeException(nameof(idx));
         }
     }
@@ -96,6 +136,26 @@ public class AppSettingsTests
         EchoCancellationEnabled = s.EchoCancellationEnabled,
         AecReferenceDeviceId = s.AecReferenceDeviceId,
         AllowAggregateAecReference = s.AllowAggregateAecReference,
+        DenoiseStrength = s.DenoiseStrength,
+        DenoiseEngineVersion = s.DenoiseEngineVersion,
+        MonitorEnabled = s.MonitorEnabled,
+        MonitorApp = s.MonitorApp,
+        MonitorMic = s.MonitorMic,
+        MonitorDeviceId = s.MonitorDeviceId,
+        MonitorGain = s.MonitorGain,
+        StartMinimized = s.StartMinimized,
+        ShowSpectrum = s.ShowSpectrum,
+        FirstRunDone = s.FirstRunDone,
+        AutoCheckUpdate = s.AutoCheckUpdate,
+        MonitorExpanded = s.MonitorExpanded,
+        NoiseGateExpanded = s.NoiseGateExpanded,
+        MicPassthrough = s.MicPassthrough,
+        LastWasRunning = s.LastWasRunning,
+        LastWasMicPassthrough = s.LastWasMicPassthrough,
+        ProxyMode = s.ProxyMode,
+        ProxyHttpAddr = s.ProxyHttpAddr,
+        ProxySocksAddr = s.ProxySocksAddr,
+        ProxyUrlPrefix = s.ProxyUrlPrefix,
     };
 
     private static void TryDelete(string path)
@@ -106,18 +166,48 @@ public class AppSettingsTests
 
     // ── Generators ──
 
-    // Realistic-but-varied strings (process names, device ids, language tags), including empty.
+    // Realistic-but-varied strings (process names, device ids, proxy addresses), including empty.
     // Alphanumeric chars keep the JSON round-trip lossless (no unpaired-surrogate edge cases).
     private static readonly Gen<string> GenStr = Gen.String[Gen.Char.AlphaNumeric, 0, 16];
 
-    // Finite, NaN/Infinity-free gains/thresholds in a reasonable range; JSON round-trips these exactly.
+    // Whitelisted language tags & proxy modes matching AppSettings.NormalizeAndMigrate invariants.
+    private static readonly string[] ValidLanguages = { "zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR" };
+    private static readonly string[] ValidProxyModes = { "none", "http", "socks5", "urlprefix" };
+
+    private static readonly Gen<string> GenLanguage =
+        from i in Gen.Int[0, ValidLanguages.Length - 1]
+        select ValidLanguages[i];
+
+    private static readonly Gen<string> GenProxyMode =
+        from i in Gen.Int[0, ValidProxyModes.Length - 1]
+        select ValidProxyModes[i];
+
+    // Finite, non-negative gains/thresholds in a reasonable range; JSON round-trips these exactly.
     private static readonly Gen<float> GenGain = Gen.Float[0f, 4f];
+    private static readonly Gen<float> GenUnitFloat = Gen.Float[0f, 1f];
 
     // Random hotkeys: modifiers across the MOD_* power set (0..15), key across the VK ushort range.
     private static readonly Gen<HotkeyBinding> GenHotkey =
         Gen.Select(Gen.Int[0, 15], Gen.Int[0, 65535], (m, k) => new HotkeyBinding((uint)m, (uint)k));
 
-    private static readonly Gen<AppSettings> GenSettings =
+    private sealed record CorePart(
+        string LastApp, int Pid, string MicId, float AppGain, float MicGain,
+        bool MinimizeToTray, bool AutoStartPipeline, string Language, bool IsDarkTheme, bool AutoStartBoot);
+
+    private sealed record AudioPart(
+        bool GateEnabled, float GateThreshold, float DenoiseStrength, int DenoiseEngineVersion,
+        HotkeyBinding MuteHotkey, HotkeyBinding PipelineHotkey,
+        bool EchoCancellationEnabled, string AecRefId, bool AllowAggregateAec);
+
+    private sealed record MonitorUiPart(
+        bool MonitorEnabled, bool MonitorApp, bool MonitorMic, string MonitorDeviceId, float MonitorGain,
+        bool StartMinimized, bool ShowSpectrum, bool FirstRunDone, bool AutoCheckUpdate,
+        bool MonitorExpanded, bool NoiseGateExpanded, bool MicPassthrough,
+        bool LastWasRunning, bool LastWasMicPassthrough);
+
+    private sealed record ProxyPart(string ProxyMode, string HttpAddr, string SocksAddr, string UrlPrefix);
+
+    private static readonly Gen<CorePart> GenCorePart =
         from lastApp in GenStr
         from pid in Gen.Int
         from micId in GenStr
@@ -125,35 +215,94 @@ public class AppSettingsTests
         from micGain in GenGain
         from minimizeToTray in Gen.Bool
         from autoStartPipeline in Gen.Bool
-        from language in GenStr
+        from language in GenLanguage
         from isDarkTheme in Gen.Bool
         from autoStartBoot in Gen.Bool
+        select new CorePart(lastApp, pid, micId, appGain, micGain, minimizeToTray, autoStartPipeline, language, isDarkTheme, autoStartBoot);
+
+    private static readonly Gen<AudioPart> GenAudioPart =
         from gateEnabled in Gen.Bool
         from gateThreshold in GenGain
+        from denoiseStrength in GenUnitFloat
+        from engineVersion in Gen.Int[AppSettings.CurrentDenoiseEngineVersion, AppSettings.CurrentDenoiseEngineVersion + 2]
         from muteHotkey in GenHotkey
         from pipelineHotkey in GenHotkey
         from echoCancellationEnabled in Gen.Bool
         from aecReferenceDeviceId in GenStr
         from allowAggregateAecReference in Gen.Bool
+        select new AudioPart(gateEnabled, gateThreshold, denoiseStrength, engineVersion, muteHotkey, pipelineHotkey, echoCancellationEnabled, aecReferenceDeviceId, allowAggregateAecReference);
+
+    private static readonly Gen<MonitorUiPart> GenMonitorUiPart =
+        from monitorEnabled in Gen.Bool
+        from monitorApp in Gen.Bool
+        from monitorMic in Gen.Bool
+        from monitorDeviceId in GenStr
+        from monitorGain in GenGain
+        from startMinimized in Gen.Bool
+        from showSpectrum in Gen.Bool
+        from firstRunDone in Gen.Bool
+        from autoCheckUpdate in Gen.Bool
+        from monitorExpanded in Gen.Bool
+        from noiseGateExpanded in Gen.Bool
+        from micPassthrough in Gen.Bool
+        from lastWasRunning in Gen.Bool
+        from lastWasMicPassthrough in Gen.Bool
+        select new MonitorUiPart(
+            monitorEnabled, monitorApp, monitorMic, monitorDeviceId, monitorGain,
+            startMinimized, showSpectrum, firstRunDone, autoCheckUpdate,
+            monitorExpanded, noiseGateExpanded, micPassthrough, lastWasRunning, lastWasMicPassthrough);
+
+    private static readonly Gen<ProxyPart> GenProxyPart =
+        from mode in GenProxyMode
+        from httpAddr in GenStr
+        from socksAddr in GenStr
+        from urlPrefix in GenStr
+        select new ProxyPart(mode, httpAddr, socksAddr, urlPrefix);
+
+    private static readonly Gen<AppSettings> GenSettings =
+        from core in GenCorePart
+        from audio in GenAudioPart
+        from ui in GenMonitorUiPart
+        from proxy in GenProxyPart
         select new AppSettings
         {
-            LastAppProcessName = lastApp,
-            LastAppPid = pid,
-            LastMicDeviceId = micId,
-            AppGain = appGain,
-            MicGain = micGain,
-            MinimizeToTray = minimizeToTray,
-            AutoStartPipeline = autoStartPipeline,
-            Language = language,
-            IsDarkTheme = isDarkTheme,
-            AutoStartBoot = autoStartBoot,
-            NoiseGateEnabled = gateEnabled,
-            NoiseGateThreshold = gateThreshold,
-            MuteHotkey = muteHotkey,
-            PipelineHotkey = pipelineHotkey,
-            EchoCancellationEnabled = echoCancellationEnabled,
-            AecReferenceDeviceId = aecReferenceDeviceId,
-            AllowAggregateAecReference = allowAggregateAecReference,
+            LastAppProcessName = core.LastApp,
+            LastAppPid = core.Pid,
+            LastMicDeviceId = core.MicId,
+            AppGain = core.AppGain,
+            MicGain = core.MicGain,
+            MinimizeToTray = core.MinimizeToTray,
+            AutoStartPipeline = core.AutoStartPipeline,
+            Language = core.Language,
+            IsDarkTheme = core.IsDarkTheme,
+            AutoStartBoot = core.AutoStartBoot,
+            NoiseGateEnabled = audio.GateEnabled,
+            NoiseGateThreshold = audio.GateThreshold,
+            DenoiseStrength = audio.DenoiseStrength,
+            DenoiseEngineVersion = audio.DenoiseEngineVersion,
+            MuteHotkey = audio.MuteHotkey,
+            PipelineHotkey = audio.PipelineHotkey,
+            EchoCancellationEnabled = audio.EchoCancellationEnabled,
+            AecReferenceDeviceId = audio.AecRefId,
+            AllowAggregateAecReference = audio.AllowAggregateAec,
+            MonitorEnabled = ui.MonitorEnabled,
+            MonitorApp = ui.MonitorApp,
+            MonitorMic = ui.MonitorMic,
+            MonitorDeviceId = ui.MonitorDeviceId,
+            MonitorGain = ui.MonitorGain,
+            StartMinimized = ui.StartMinimized,
+            ShowSpectrum = ui.ShowSpectrum,
+            FirstRunDone = ui.FirstRunDone,
+            AutoCheckUpdate = ui.AutoCheckUpdate,
+            MonitorExpanded = ui.MonitorExpanded,
+            NoiseGateExpanded = ui.NoiseGateExpanded,
+            MicPassthrough = ui.MicPassthrough,
+            LastWasRunning = ui.LastWasRunning,
+            LastWasMicPassthrough = ui.LastWasMicPassthrough,
+            ProxyMode = proxy.ProxyMode,
+            ProxyHttpAddr = proxy.HttpAddr,
+            ProxySocksAddr = proxy.SocksAddr,
+            ProxyUrlPrefix = proxy.UrlPrefix,
         };
 
     [Fact]

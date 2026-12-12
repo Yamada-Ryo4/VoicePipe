@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">VoicePipe を表示</sys:String>
     <sys:String x:Key="StrTrayExit">終了</sys:String>
     <sys:String x:Key="StrNoiseGate">ノイズ低減</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 ニューラルネットワークによるリアルタイム人声ノイズ低減。マイク経路のみ作用し、アプリ音声には影響しません。強度スライダーでドライ/ウェットを混合します（0=原音、1=最大抑制）。</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 ニューラルネットワークによるリアルタイム音声ノイズ低減。マイク経路のみ作用し、アプリ音声には影響しません。強度スライダーで最大減衰量を調整します（0%=原音、既定75%=自然な声質と抑制のバランス、100%=最大抑制）。</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">ノイズ低減を有効化（マイクのみ）</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">しきい値</sys:String>
     <sys:String x:Key="StrDenoiseStrength">強度</sys:String>
@@ -97,4 +97,20 @@
     <sys:String x:Key="StrOpenConsole">ライブコンソールを開く</sys:String>
     <sys:String x:Key="StrDriverSection">ドライバー検出と修復</sys:String>
     <sys:String x:Key="StrDriverRepair">検出・修復</sys:String>
+    <sys:String x:Key="StrDenoiseFailedStatus">⚠ ノイズ除去エンジンが利用できません（原音を安全にスルー中）</sys:String>
+    <sys:String x:Key="StrDeviceOfflineSuffix"> (未接続)</sys:String>
+    <sys:String x:Key="StrSavedDeviceFallback">保存済みデバイス</sys:String>
+    <sys:String x:Key="StrCableOk">VB-Cable ドライバーは正常です。修復の必要はありません。</sys:String>
+    <sys:String x:Key="StrNoCable">VB-Cable ドライバーが検出されません</sys:String>
+    <sys:String x:Key="StrCableRepairManual">VB-Cable 仮想オーディオドライバーが検出されませんでした。&#10;&#10;https://vb-audio.com/Cable/ からダウンロードしてインストールし、PC を再起動してください。&#10;&#10;ダウンロードページを開きますか？</sys:String>
+    <sys:String x:Key="StrCableRepairPrompt">VB-Cable 仮想オーディオドライバーの異常が検出されたため、VoicePipe が正常に動作できません。&#10;&#10;修復を試みますか？（VB-Cable をアンインストール後に再インストールします。管理者権限が必要です）</sys:String>
+    <sys:String x:Key="StrCableRepairing">VB-Cable ドライバーを修復中...</sys:String>
+    <sys:String x:Key="StrCableRepaired">VB-Cable の修復に成功しました！</sys:String>
+    <sys:String x:Key="StrCableRepairRestart">VB-Cable ドライバーを再インストールしました！&#10;&#10;仮想オーディオドライバーを完全に有効にするため、今すぐ PC を再起動することをおすすめします。&#10;&#10;今すぐ再起動しますか？</sys:String>
+    <sys:String x:Key="StrCableRepairFail">VB-Cable の修復に失敗しました</sys:String>
+    <sys:String x:Key="StrCableRepairFailRestart">修復後も VB-Cable ドライバーが検出されませんでした。&#10;&#10;ドライバーはインストール済みで、有効化に再起動が必要な場合があります。&#10;今すぐ再起動しますか？&#10;&#10;再起動後も使用できない場合は、https://vb-audio.com/Cable/ から手動でダウンロードしてインストールしてください。</sys:String>
+    <sys:String x:Key="StrTroubleshootTitle">トラブルシューティング</sys:String>
+    <sys:String x:Key="StrTroubleshootDesc">VB-Cable デバイスが応答しない場合や音声に異常がある場合は、Windows オーディオサービスの再起動をお試しください。</sys:String>
+    <sys:String x:Key="StrRestartAudioServiceBtn">オーディオサービスを再起動</sys:String>
+    <sys:String x:Key="StrRepairVbCableBtn">検出・修復</sys:String>
 </ResourceDictionary>

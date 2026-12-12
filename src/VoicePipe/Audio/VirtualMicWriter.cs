@@ -14,18 +14,22 @@ public class VirtualMicWriter : IDisposable
 {
     private WasapiOut? _wasapiOut;
     private MMDevice? _device;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private volatile bool _stopRequested;
     private volatile bool _playbackFailed;
-    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile TaskCompletionSource _stopped = CreateCompletedTcs();
     public event EventHandler<Exception?>? PlaybackStopped;
+
+    private static TaskCompletionSource CreateCompletedTcs()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.TrySetResult();
+        return tcs;
+    }
 
     public static readonly WaveFormat OutputFormat =
         WaveFormat.CreateIeeeFloatWaveFormat(AudioFormat.SampleRate, AudioFormat.Channels);
 
-    // ★ 缓存上次成功命中的 CABLE Input 设备 ID。
-    // 首次启动需要枚举全部 Render 端点（每端点都查 PropertyStore，多设备机器累计 300-500ms），
-    // 命中后存住，下次开混音直接用 enumerator.GetDevice(id) 跳过整个枚举循环（~50ms）。
-    // 用户卸载/重装 VB-Cable 会让 ID 失效 → 命中失败时回退全量枚举并刷新缓存。
     private static string? _cachedCableInputId;
     private static readonly object _cacheLock = new();
 
@@ -42,6 +46,96 @@ public class VirtualMicWriter : IDisposable
             friendlyName.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
 
         return isVirtualCable && isCableInput && !isCableOutput;
+    }
+
+    // 监听侧严格拦截所有 VB-Audio / VB-Cable / VoiceMeeter 虚拟线（含无连字符 PnP ID 如 VBAudioVACAWDM / VBAudioVMVAIO，宁可宽拦防泄音）。
+    private static readonly string[] VirtualCableDriverMarkers =
+    {
+        "VBAudioVACWDM",
+        "VBAudioVACMME",
+        "VBAudioVAC",
+        "VBAudio",
+        "vbaudio_cable",
+        "VBCable",
+        "VB-Audio",
+        "CABLE Input",
+        "CABLE-A Input",
+        "CABLE-B Input"
+    };
+
+    // Writer 目标选路仅接受精确的 VB-Cable 驱动标识（不含宽泛 "VB-Audio"/"VBAudio"，避免误选同厂 VoiceMeeter）。
+    private static readonly string[] ExactVbCableWriterDriverMarkers =
+    {
+        "VBAudioVACWDM",
+        "VBAudioVACMME",
+        "vbaudio_cable",
+        "VBCable"
+    };
+
+    /// <summary>检查渲染端点的 PnP 硬件 ID / 驱动服务 / 注册表元数据是否属于 VB-Cable 虚拟送话设备（正向驱动身份不受友好名否决）。</summary>
+    internal static bool IsVirtualCableRenderMetadata(string? metadata)
+    {
+        if (string.IsNullOrWhiteSpace(metadata)) return false;
+        foreach (string marker in VirtualCableDriverMarkers)
+        {
+            if (metadata.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool IsExactVbCableWriterMetadata(string? metadata)
+    {
+        if (string.IsNullOrWhiteSpace(metadata)) return false;
+        foreach (string marker in ExactVbCableWriterDriverMarkers)
+        {
+            if (metadata.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 识别任何指向 VB-Cable 虚拟送话输入的渲染端点（按缓存 ID、驱动硬件元数据、友好名三重校验）。
+    /// 对真实 Windows Render 端点，若 <paramref name="failClosedOnUnreadableMetadata"/> 为 true 且无法读取驱动元数据，
+    /// 宁可拒绝激活也不冒险向未知/改名虚拟线送音。
+    /// </summary>
+    internal static bool IsVirtualCableRenderDevice(
+        string? friendlyName,
+        string? deviceId = null,
+        bool failClosedOnUnreadableMetadata = false)
+    {
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            string? cachedId;
+            lock (_cacheLock) cachedId = _cachedCableInputId;
+            if (!string.IsNullOrEmpty(cachedId) && string.Equals(cachedId, deviceId, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (EndpointMetadataReader.IsWindowsEndpointId(deviceId))
+            {
+                if (EndpointMetadataReader.TryGetRenderEndpointDriverMetadata(deviceId, out string driverMeta))
+                {
+                    if (IsVirtualCableRenderMetadata(driverMeta))
+                        return true;
+                }
+                else if (failClosedOnUnreadableMetadata)
+                {
+                    // 未读到任何精确 PnP/驱动身份键时 fail-closed，绝不把仅含友好名的未知端点当成安全物理设备。
+                    return true;
+                }
+            }
+        }
+        if (string.IsNullOrWhiteSpace(friendlyName)) return false;
+        if (IsCableInputEndpointName(friendlyName)) return true;
+
+        bool isCableOutput = friendlyName.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
+        if (isCableOutput) return false;
+        return friendlyName.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("CABLE-A Input", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("CABLE-B Input", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("VB-Audio Virtual Cable", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -68,7 +162,11 @@ public class VirtualMicWriter : IDisposable
                 10); // 10ms 超低延迟
                 
             _wasapiOut.Init(mixEngine);
-            _wasapiOut.PlaybackStopped += OnPlaybackStopped;
+            var localStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var boundOut = _wasapiOut;
+            _stopped = localStopped;
+            boundOut.PlaybackStopped += (_, e) => OnPlaybackStopped(boundOut, localStopped, e);
+            _stopRequested = false;
             _playbackFailed = false;
             _wasapiOut.Play();
             Serilog.Log.Information("VirtualMicWriter: WASAPI 初始化完成 设备={Name} 格式={Rate}Hz/{Ch}ch/Float32",
@@ -82,10 +180,19 @@ public class VirtualMicWriter : IDisposable
         }
     }
 
+    internal static bool IsVerifiedCableInputRenderEndpoint(string friendlyName, string deviceId)
+    {
+        if (EndpointMetadataReader.IsWindowsEndpointId(deviceId))
+        {
+            // 对真实 Windows Render 端点要求精确的 VB-Cable 驱动硬件元数据（不含宽泛 VB-Audio），防误选 VoiceMeeter 或物理扬声器。
+            return EndpointMetadataReader.TryGetRenderEndpointDriverMetadata(deviceId, out string driverMeta) &&
+                   IsExactVbCableWriterMetadata(driverMeta);
+        }
+        return IsCableInputEndpointName(friendlyName);
+    }
+
     private static MMDevice? FindCableInputDevice(bool logFound = false)
     {
-        // ★ 快路径：用缓存的设备 ID 直接 GetDevice。
-        // 命中：跳过整个枚举（~50ms vs ~500ms）。失败（设备已卸载/驱动重装）：清缓存回退慢路径。
         string? cachedId;
         lock (_cacheLock) cachedId = _cachedCableInputId;
         if (!string.IsNullOrEmpty(cachedId))
@@ -97,12 +204,10 @@ public class VirtualMicWriter : IDisposable
                 {
                     var dev = enumerator.GetDevice(cachedId);
                     if (dev != null && dev.State == DeviceState.Active &&
-                        IsCableInputEndpointName(dev.FriendlyName))
+                        IsVerifiedCableInputRenderEndpoint(dev.FriendlyName, dev.ID))
                     {
                         if (logFound)
                             Serilog.Log.Information("VirtualMicWriter: 找到 VB-Cable 输出（缓存命中） → {Name} ({Id})", dev.FriendlyName, dev.ID);
-                        // enumerator 统一交给下方 finally Dispose（NAudio 的 MMDevice 持有独立 COM 引用，
-                        // 与 enumerator 解耦，Dispose enumerator 安全）。这里只 return dev。
                         return dev;
                     }
                     try { dev?.Dispose(); } catch { }
@@ -111,12 +216,10 @@ public class VirtualMicWriter : IDisposable
             }
             catch
             {
-                // 缓存失效（设备 ID 不存在），清掉，落入慢路径
             }
             lock (_cacheLock) _cachedCableInputId = null;
         }
 
-        // 慢路径：全量枚举 Render 端点
         try
         {
             using var enumerator = new MMDeviceEnumerator();
@@ -125,11 +228,9 @@ public class VirtualMicWriter : IDisposable
             MMDevice? match = null;
             foreach (var device in devices)
             {
-                // ★ 命中前不要提前 return：否则循环里此前遍历过的非命中设备不会被 Dispose（COM 泄漏，
-                //   且 IsCableInputAvailable 每 2 秒走一次会持续累积）。命中后保存、其余一律 Dispose。
-                if (match == null && IsCableInputEndpointName(device.FriendlyName))
+                if (match == null && IsVerifiedCableInputRenderEndpoint(device.FriendlyName, device.ID))
                 {
-                    match = device; // 保留命中的，调用方负责 Dispose
+                    match = device;
                 }
                 else
                 {
@@ -164,44 +265,61 @@ public class VirtualMicWriter : IDisposable
     /// 当前 Writer 是否仍在运行（有活动的 WasapiOut 实例）。
     /// PipelineManager 据此判断启动新管线时是否能复用现有 Writer，避免无谓拆建。
     /// </summary>
-    public bool IsAlive => _wasapiOut != null && !_disposed && !_playbackFailed &&
-                           _wasapiOut.PlaybackState == PlaybackState.Playing;
-
-    private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
+    public bool IsAlive
     {
+        get
+        {
+            var output = Volatile.Read(ref _wasapiOut);
+            if (output == null || _disposed || _playbackFailed) return false;
+            try { return output.PlaybackState == PlaybackState.Playing; }
+            catch { return false; }
+        }
+    }
+
+    private void OnPlaybackStopped(WasapiOut source, TaskCompletionSource localStopped, StoppedEventArgs e)
+    {
+        localStopped.TrySetResult();
+        if (!ReferenceEquals(Volatile.Read(ref _wasapiOut), source))
+            return;
         if (e.Exception != null)
         {
             _playbackFailed = true;
             Serilog.Log.Error(e.Exception, "VirtualMicWriter: playback stopped unexpectedly");
         }
-        _stopped.TrySetResult();
+        else if (!_stopRequested)
+        {
+            _playbackFailed = true;
+            Serilog.Log.Warning("VirtualMicWriter: playback stopped unexpectedly without exception");
+        }
         PlaybackStopped?.Invoke(this, e.Exception);
     }
 
-    public Task StopAsync() => Task.Run(Stop);
+    public async Task StopAsync()
+    {
+        var stoppedTcs = _stopped;
+        await Task.Run(Stop).ConfigureAwait(false);
+        try { await stoppedTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
+        catch { }
+    }
 
     public void Stop()
     {
-        var output = _wasapiOut;
-        _wasapiOut = null; // revoke health/ownership before potentially slow native shutdown
-        try
-        {
-            if (output != null) output.PlaybackStopped -= OnPlaybackStopped;
-            output?.Stop();
-            output?.Dispose();
-        }
-        catch { }
-        finally { _stopped.TrySetResult(); }
-        _device?.Dispose();
-        _device = null;
+        _stopRequested = true;
+        var output = Interlocked.Exchange(ref _wasapiOut, null); // revoke health/ownership before potentially slow native shutdown
+        var stoppedTcs = _stopped;
+        try { output?.Stop(); } catch { }
+        try { output?.Dispose(); } catch { }
+        stoppedTcs.TrySetResult();
+        var device = Interlocked.Exchange(ref _device, null);
+        try { device?.Dispose(); } catch { }
     }
 
     public void Dispose()
     {
         if (!_disposed)
         {
-            Stop();
             _disposed = true;
+            Stop();
         }
     }
 }

@@ -86,7 +86,7 @@
                 <StackPanel Grid.Column="0">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
                         <TextBlock FontSize="22" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">VoicePipe</TextBlock>
-                        <TextBlock Text="v1.2.56" FontSize="11" Foreground="{DynamicResource TextSecBrush}"
+                        <TextBlock Text="v1.2.57" FontSize="11" Foreground="{DynamicResource TextSecBrush}"
                                    VerticalAlignment="Bottom" Margin="8,0,0,4"/>
                     </StackPanel>
                     <TextBlock Text="{DynamicResource StrSubtitle}"
@@ -489,7 +489,7 @@
                             <TextBlock Grid.Column="0" Text="{DynamicResource StrMicrophone}"
                                        VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecBrush}"/>
                             <ui:SmoothSlider Grid.Column="1" Value="{Binding MicGain, Mode=TwoWay}"
-                                    Minimum="0" Maximum="2" VerticalAlignment="Center"/>
+                                    Minimum="0" Maximum="3" VerticalAlignment="Center"/>
                             <TextBlock Grid.Column="2" Text="{Binding MicGain, StringFormat={}{0:P0}}"
                                        Foreground="{DynamicResource TextPrimaryBrush}"
                                        HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
@@ -564,8 +564,8 @@
                                       ToolTip="{DynamicResource StrNoiseGateTooltip}"/>
                         </Grid>
 
-                        <!-- 强度滑块仅在降噪开启时显示，关闭时折叠节省空间。
-                             v1.2.12: 用 DataTrigger 配 Storyboard 做淡入 + 上滑 8px 展开动画，
+                        <!-- 强度滑块由独立卡片折叠态 NoiseGateExpanded 控制（与降噪开关解耦）。
+                             用 DataTrigger 配 Storyboard 做淡入 + 上滑 8px 展开动画，
                              隐藏时先动画再设 Collapsed（避免动画被瞬间裁剪掉）。 -->
                         <Grid Margin="0,12,0,0">
                             <Grid.RenderTransform>
@@ -708,7 +708,7 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                             <TextBlock Text="{DynamicResource StrAecReferenceDevice}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
                             <ComboBox Grid.Column="1" Height="28"
-                                      ItemsSource="{Binding MonitorDevices}"
+                                      ItemsSource="{Binding AecReferenceDevices}"
                                       SelectedItem="{Binding SelectedAecReferenceDevice, Mode=TwoWay}"
                                       DisplayMemberPath="Name"
                                       Foreground="{DynamicResource TextPrimaryBrush}"
@@ -920,18 +920,26 @@
                         BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                         CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
                     <StackPanel>
-                        <TextBlock Text="故障排除"
+                        <TextBlock Text="{DynamicResource StrTroubleshootTitle}"
                                    Foreground="{DynamicResource TextPrimaryBrush}"
                                    FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <TextBlock Text="如果 VB-Cable 设备失效或音频异常，可尝试重启 Windows 音频服务。"
+                        <TextBlock Text="{DynamicResource StrTroubleshootDesc}"
                                    Foreground="{DynamicResource TextSecBrush}"
                                    FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-                        <Button Style="{StaticResource GhostButton}"
-                                Padding="14,6" FontSize="12"
-                                Foreground="{DynamicResource TextPrimaryBrush}"
-                                Content="重启音频服务"
-                                Command="{Binding RestartAudioServiceCommand}"
-                                HorizontalAlignment="Left"/>
+                        <StackPanel Orientation="Horizontal">
+                            <Button Style="{StaticResource GhostButton}"
+                                    Padding="14,6" FontSize="12"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    Content="{DynamicResource StrRestartAudioServiceBtn}"
+                                    Command="{Binding RestartAudioServiceCommand}"
+                                    HorizontalAlignment="Left"/>
+                            <Button Style="{StaticResource GhostButton}"
+                                    Padding="14,6" FontSize="12" Margin="10,0,0,0"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    Content="{DynamicResource StrRepairVbCableBtn}"
+                                    Click="RepairVbCable_Click"
+                                    HorizontalAlignment="Left"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

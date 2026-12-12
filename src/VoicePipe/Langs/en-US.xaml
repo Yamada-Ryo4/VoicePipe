@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">Show VoicePipe</sys:String>
     <sys:String x:Key="StrTrayExit">Exit</sys:String>
     <sys:String x:Key="StrNoiseGate">Noise Reduction</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 neural-network real-time voice denoiser. Microphone path only — App audio is untouched. The strength slider blends dry/wet (0 = original voice, 1 = maximum suppression).</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">DeepFilterNet3 neural-network real-time voice denoiser. Microphone path only — App audio is untouched. The strength slider controls the native attenuation limit (0% = passthrough, default 75% balances clarity &amp; suppression, 100% = strongest suppression).</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">Enable noise reduction (microphone only)</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">Threshold</sys:String>
     <sys:String x:Key="StrDenoiseStrength">Strength</sys:String>
@@ -97,4 +97,20 @@
     <sys:String x:Key="StrOpenConsole">Open Live Console</sys:String>
     <sys:String x:Key="StrDriverSection">Driver Detection &amp; Repair</sys:String>
     <sys:String x:Key="StrDriverRepair">Detect &amp; Repair</sys:String>
+    <sys:String x:Key="StrDenoiseFailedStatus">⚠ Denoise engine unavailable (bypassed safely)</sys:String>
+    <sys:String x:Key="StrDeviceOfflineSuffix"> (Offline)</sys:String>
+    <sys:String x:Key="StrSavedDeviceFallback">Saved device</sys:String>
+    <sys:String x:Key="StrCableOk">VB-Cable driver is healthy. No repair needed.</sys:String>
+    <sys:String x:Key="StrNoCable">VB-Cable driver not detected</sys:String>
+    <sys:String x:Key="StrCableRepairManual">VB-Cable virtual audio driver was not detected.&#10;&#10;Please download and install it from https://vb-audio.com/Cable/ and restart your computer.&#10;&#10;Open the download page now?</sys:String>
+    <sys:String x:Key="StrCableRepairPrompt">VB-Cable virtual audio driver appears unavailable, so VoicePipe cannot output audio.&#10;&#10;Try repairing it now? (This will uninstall and reinstall VB-Cable and requires administrator privileges.)</sys:String>
+    <sys:String x:Key="StrCableRepairing">Repairing VB-Cable driver...</sys:String>
+    <sys:String x:Key="StrCableRepaired">VB-Cable repaired successfully!</sys:String>
+    <sys:String x:Key="StrCableRepairRestart">VB-Cable driver has been reinstalled!&#10;&#10;Restarting your computer now is recommended so the virtual audio driver takes full effect.&#10;&#10;Restart now?</sys:String>
+    <sys:String x:Key="StrCableRepairFail">VB-Cable repair failed</sys:String>
+    <sys:String x:Key="StrCableRepairFailRestart">VB-Cable driver is still not detected after repair.&#10;&#10;The driver may already be installed and require a reboot to activate.&#10;Restart now?&#10;&#10;If it still does not work after restarting, please download and install it manually from https://vb-audio.com/Cable/.</sys:String>
+    <sys:String x:Key="StrTroubleshootTitle">Troubleshooting</sys:String>
+    <sys:String x:Key="StrTroubleshootDesc">If the VB-Cable device stops responding or audio behaves abnormally, try restarting the Windows Audio service.</sys:String>
+    <sys:String x:Key="StrRestartAudioServiceBtn">Restart Audio Service</sys:String>
+    <sys:String x:Key="StrRepairVbCableBtn">Detect &amp; Repair</sys:String>
 </ResourceDictionary>

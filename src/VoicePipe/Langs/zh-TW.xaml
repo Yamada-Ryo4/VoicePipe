@@ -1,8 +1,8 @@
 ﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=System.Runtime">
-    <sys:String x:Key="StrSubtitle">捕獲 App 音頻 + 混合麥克風 → 輸出到虛擬麥克風</sys:String>
-    <sys:String x:Key="StrAppAudioSource">App 音頻源</sys:String>
+    <sys:String x:Key="StrSubtitle">捕獲 App 音訊 + 混合麥克風 → 輸出到虛擬麥克風</sys:String>
+    <sys:String x:Key="StrAppAudioSource">App 音訊源</sys:String>
     <sys:String x:Key="StrRefreshProcesses">重新整理進程列表</sys:String>
     <sys:String x:Key="StrUseThisSource">✓  使用此源</sys:String>
     <sys:String x:Key="StrCurrentSource">目前使用此源</sys:String>
@@ -10,7 +10,7 @@
     <sys:String x:Key="StrMicrophoneInput">麥克風輸入</sys:String>
     <sys:String x:Key="StrRefresh">重新整理</sys:String>
     <sys:String x:Key="StrVolumeControl">音量控制</sys:String>
-    <sys:String x:Key="StrAppAudio">應用音頻</sys:String>
+    <sys:String x:Key="StrAppAudio">應用音訊</sys:String>
     <sys:String x:Key="StrMicrophone">麥克風</sys:String>
     <sys:String x:Key="StrWaveformPreview">波形預覽</sys:String>
     <sys:String x:Key="StrStop">停止</sys:String>
@@ -35,7 +35,7 @@
     <sys:String x:Key="StrTrayShow">顯示 VoicePipe</sys:String>
     <sys:String x:Key="StrTrayExit">結束</sys:String>
     <sys:String x:Key="StrNoiseGate">降噪</sys:String>
-    <sys:String x:Key="StrNoiseGateTooltip">基於 DeepFilterNet3 神經網路的即時人聲降噪，僅作用於麥克風路徑，不影響 App 音訊。強度滑桿控制乾濕混合（0=純原聲，1=最徹底去噪）。</sys:String>
+    <sys:String x:Key="StrNoiseGateTooltip">基於 DeepFilterNet3 神經網路的即時人聲降噪，僅作用於麥克風路徑，不影響 App 音訊。強度滑桿控制頻域最大降噪深度（0%=原聲直通，預設 75% 兼顧壓噪與防吞字，100%=強力壓噪）。</sys:String>
     <sys:String x:Key="StrNoiseGateEnable">啟用降噪（僅麥克風）</sys:String>
     <sys:String x:Key="StrNoiseGateThreshold">閾值</sys:String>
     <sys:String x:Key="StrDenoiseStrength">強度</sys:String>
@@ -97,4 +97,20 @@
     <sys:String x:Key="StrOpenConsole">開啟即時控制台</sys:String>
     <sys:String x:Key="StrDriverSection">驅動偵測與修復</sys:String>
     <sys:String x:Key="StrDriverRepair">偵測修復</sys:String>
+    <sys:String x:Key="StrDenoiseFailedStatus">⚠ 降噪引擎不可用，已安全旁路原聲</sys:String>
+    <sys:String x:Key="StrDeviceOfflineSuffix"> (未連線)</sys:String>
+    <sys:String x:Key="StrSavedDeviceFallback">已儲存裝置</sys:String>
+    <sys:String x:Key="StrCableOk">VB-Cable 驅動程式狀態正常，無需修復。</sys:String>
+    <sys:String x:Key="StrNoCable">未偵測到 VB-Cable 驅動程式</sys:String>
+    <sys:String x:Key="StrCableRepairManual">未偵測到 VB-Cable 虛擬音效卡驅動程式。&#10;&#10;請前往 https://vb-audio.com/Cable/ 下載安裝後重新啟動電腦。&#10;&#10;是否開啟下載頁面？</sys:String>
+    <sys:String x:Key="StrCableRepairPrompt">偵測到 VB-Cable 虛擬音效卡驅動程式異常，VoicePipe 無法正常運作。&#10;&#10;是否嘗試修復？（將解除安裝並重新安裝 VB-Cable 驅動程式，需要系統管理員權限）</sys:String>
+    <sys:String x:Key="StrCableRepairing">正在修復 VB-Cable 驅動程式...</sys:String>
+    <sys:String x:Key="StrCableRepaired">VB-Cable 修復成功！</sys:String>
+    <sys:String x:Key="StrCableRepairRestart">VB-Cable 驅動程式已重新安裝！&#10;&#10;建議立即重新啟動電腦，讓虛擬音效卡驅動程式完全生效。&#10;&#10;是否立即重新啟動？</sys:String>
+    <sys:String x:Key="StrCableRepairFail">VB-Cable 修復失敗</sys:String>
+    <sys:String x:Key="StrCableRepairFailRestart">VB-Cable 修復後仍未偵測到驅動程式。&#10;&#10;驅動程式可能已安裝但需要重新啟動電腦才能生效。&#10;是否立即重新啟動？&#10;&#10;如果重新啟動後仍無法使用，請手動前往 https://vb-audio.com/Cable/ 下載安裝。</sys:String>
+    <sys:String x:Key="StrTroubleshootTitle">疑難排解</sys:String>
+    <sys:String x:Key="StrTroubleshootDesc">如果 VB-Cable 裝置失效或音訊異常，可嘗試重新啟動 Windows 音訊服務。</sys:String>
+    <sys:String x:Key="StrRestartAudioServiceBtn">重新啟動音訊服務</sys:String>
+    <sys:String x:Key="StrRepairVbCableBtn">偵測修復</sys:String>
 </ResourceDictionary>

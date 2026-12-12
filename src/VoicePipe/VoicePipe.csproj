@@ -14,9 +14,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <!-- 版本号：与界面标题、安装包 AppVersion 保持一致。UpdateService 读程序集版本判断本地版本。 -->
-    <Version>1.2.56</Version>
-    <AssemblyVersion>1.2.56.0</AssemblyVersion>
-    <FileVersion>1.2.56.0</FileVersion>
+    <Version>1.2.57</Version>
+    <AssemblyVersion>1.2.57.0</AssemblyVersion>
+    <FileVersion>1.2.57.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -32,25 +32,42 @@
     <Resource Include="assets\voicepipe.ico" Condition="Exists('assets\voicepipe.ico')" />
   </ItemGroup>
 
-  <!-- DeepFilterNet3 + SpeexDSP 原生麦克风处理库（x64），随程序输出到运行目录供 P/Invoke 加载 -->
+  <!-- DeepFilterNet3 + SpeexDSP 原生麦克风处理库（x64），随程序输出与发布到运行目录供 P/Invoke 加载 -->
   <ItemGroup>
-    <None Include="native\speexdsp.dll" Condition="Exists('native\speexdsp.dll')">
+    <None Include="native\speexdsp.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Link>speexdsp.dll</Link>
     </None>
-    <None Include="native\deepfilter.dll" Condition="Exists('native\deepfilter.dll')">
+    <None Include="native\deepfilter.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Link>deepfilter.dll</Link>
     </None>
-    <None Include="native\vcruntime140.dll" Condition="Exists('native\vcruntime140.dll')">
+    <None Include="native\vcruntime140.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Link>vcruntime140.dll</Link>
     </None>
-    <None Include="native\DeepFilterNet3_onnx.tar.gz" Condition="Exists('native\DeepFilterNet3_onnx.tar.gz')">
+    <None Include="native\DeepFilterNet3_onnx.tar.gz">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Link>DeepFilterNet3_onnx.tar.gz</Link>
     </None>
+    <None Include="native\DEEPFILTERNET_NOTICE.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Link>DEEPFILTERNET_NOTICE.txt</Link>
+    </None>
   </ItemGroup>
+
+  <Target Name="VerifyRequiredNativeAssets" BeforeTargets="Build;Publish">
+    <Error Condition="!Exists('native\speexdsp.dll')" Text="Missing required native asset: native\speexdsp.dll" />
+    <Error Condition="!Exists('native\deepfilter.dll')" Text="Missing required native asset: native\deepfilter.dll" />
+    <Error Condition="!Exists('native\vcruntime140.dll')" Text="Missing required native asset: native\vcruntime140.dll" />
+    <Error Condition="!Exists('native\DeepFilterNet3_onnx.tar.gz')" Text="Missing required native asset: native\DeepFilterNet3_onnx.tar.gz" />
+    <Error Condition="!Exists('native\DEEPFILTERNET_NOTICE.txt')" Text="Missing required native notice: native\DEEPFILTERNET_NOTICE.txt" />
+  </Target>
 
 </Project>
 

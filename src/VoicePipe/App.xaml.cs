@@ -28,9 +28,12 @@ public partial class App : Application
         if (!createdNew)
         {
             MessageBox.Show("VoicePipe 已在运行中。", "VoicePipe", MessageBoxButton.OK, MessageBoxImage.Information);
-            Shutdown(0);
+            RequestShutdown(0);
             return;
         }
+
+        // 系统关机/注销时通过统一关停路径进入退出清理（避免被 MinimizeToTray 拦截丢设置）。
+        SessionEnding += (_, _) => RequestShutdown();
 
         // ★ 先初始化 Serilog，再注册异常处理器。
         //   原顺序是先注册 handler 再初始化 Logger，若 OnStartup 极早期（handler 已注册、Logger 未赋值）抛异常，
@@ -61,8 +64,8 @@ public partial class App : Application
                 "VoicePipe 错误", MessageBoxButton.OK, MessageBoxImage.Error);
             args.Handled = true;
             // ★ OnExplicitShutdown 模式下，仅设 Handled=true 进程不会退出（无窗口、Mutex 不释放，
-            //   下次启动被判"已在运行中"）。显式 Shutdown(1) 终止进程并释放 Mutex。
-            Shutdown(1);
+            //   下次启动被判"已在运行中"）。通过 RequestShutdown(1) 走统一退出清理并终止进程。
+            RequestShutdown(1);
         };
 
         AppDomain.CurrentDomain.UnhandledException += (s, args) =>
@@ -95,7 +98,7 @@ public partial class App : Application
                 $"VoicePipe 启动失败：\n\n{ex.Message}\n\n{ex.InnerException?.Message}",
                 "启动错误", MessageBoxButton.OK, MessageBoxImage.Error);
             // MainWindow 构造失败：显式关闭，避免在 OnExplicitShutdown 下进程无窗口挂起
-            Shutdown(1);
+            RequestShutdown(1);
         }
     }
 

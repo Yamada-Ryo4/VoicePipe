@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -25,6 +26,7 @@ public partial class MainWindow : Window
     private readonly AutoStartService _autoStart = new();
     private bool _realExit; // 托盘"退出"或 MinimizeToTray=false 时为 true，允许真正关闭
     private bool _cleanupStarted;
+    private bool _repairingVbCable;
 
     public MainWindow()
     {
@@ -57,8 +59,53 @@ public partial class MainWindow : Window
         Activated   += (_, _) => (DataContext as ViewModels.MainViewModel)?.SetWindowFocused(true);
         Deactivated += (_, _) => (DataContext as ViewModels.MainViewModel)?.SetWindowFocused(false);
 
+        // ★ 拦截未展开 ComboBox 上的鼠标滚轮事件，防止滚动页面时误切音源/麦克风/监听/AEC设备/语言，
+        //   并将滚轮事件向上透传给外层 ScrollViewer，保证页面正常顺滑滚动。
+        AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler(OnWindowPreviewMouseWheel), handledEventsToo: false);
+
         // ★ 窗口句柄就绪后初始化全局热键并注册保存的绑定；同时对账开机自启状态
         SourceInitialized += OnSourceInitialized;
+    }
+
+    internal static void OnWindowPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || e.OriginalSource is not DependencyObject source)
+            return;
+
+        var combo = FindVisualAncestor<ComboBox>(source);
+        if (combo == null || combo.IsDropDownOpen)
+            return;
+
+        e.Handled = true;
+        var parent = FindVisualAncestor<UIElement>(GetSafeParent(combo));
+        if (parent != null)
+        {
+            var forwarded = new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+            {
+                RoutedEvent = UIElement.MouseWheelEvent,
+                Source = combo
+            };
+            parent.RaiseEvent(forwarded);
+        }
+    }
+
+    private static DependencyObject? GetSafeParent(DependencyObject? current)
+    {
+        if (current == null) return null;
+        return current is Visual or System.Windows.Media.Media3D.Visual3D
+            ? VisualTreeHelper.GetParent(current) ?? LogicalTreeHelper.GetParent(current)
+            : LogicalTreeHelper.GetParent(current);
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current != null)
+        {
+            if (current is T match)
+                return match;
+            current = GetSafeParent(current);
+        }
+        return null;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -125,11 +172,25 @@ public partial class MainWindow : Window
                     : (Application.Current.TryFindResource("StrTipMicUnmuted") as string ?? "Microphone unmuted"));
                 break;
             case HotkeyManager.Action.TogglePipeline:
-                vm.TogglePipeline();
-                ShowTrayTip(vm.IsRunning
-                    ? (Application.Current.TryFindResource("StrTipPipelineOn") as string ?? "Mixing started")
-                    : (Application.Current.TryFindResource("StrTipPipelineOff") as string ?? "Mixing stopped"));
+                _ = TogglePipelineAndNotifyAsync(vm);
                 break;
+        }
+    }
+
+    private async Task TogglePipelineAndNotifyAsync(ViewModels.MainViewModel vm)
+    {
+        try
+        {
+            bool wasRunning = vm.IsRunning;
+            bool nowRunning = await vm.TogglePipelineAsync();
+            if (nowRunning == wasRunning) return;
+            ShowTrayTip(nowRunning
+                ? (Application.Current?.TryFindResource("StrTipPipelineOn") as string ?? "Mixing started")
+                : (Application.Current?.TryFindResource("StrTipPipelineOff") as string ?? "Mixing stopped"));
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "全局热键切换管线异常");
         }
     }
 
@@ -222,11 +283,23 @@ public partial class MainWindow : Window
         Serilog.Log.Information("热键已重置为未设置");
     }
 
-    // ── VB-Cable 驱动修复 ──
+    // ── VB-Cable 驱动修复（防双击重入）──
     private async void RepairVbCable_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not ViewModels.MainViewModel vm) return;
-        await vm.RepairVbCableAsync();
+        if (_repairingVbCable || DataContext is not ViewModels.MainViewModel vm) return;
+        _repairingVbCable = true;
+        try
+        {
+            await vm.RepairVbCableAsync();
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "RepairVbCable_Click: 异常");
+        }
+        finally
+        {
+            _repairingVbCable = false;
+        }
     }
 
     // ── 首次使用引导："知道了"关闭并持久化 ──
@@ -333,10 +406,11 @@ public partial class MainWindow : Window
                 settings.Save();
                 Serilog.Log.Information("语言切换: {Lang}", newLang);
 
-                // Update theme button label after lang change
-                string dark = Application.Current.TryFindResource("StrThemeDark") as string ?? "Dark";
-                string light = Application.Current.TryFindResource("StrThemeLight") as string ?? "Light";
+                // Update theme button label and ViewModel localized device labels immediately after lang change
+                string dark = Application.Current?.TryFindResource("StrThemeDark") as string ?? "Dark";
+                string light = Application.Current?.TryFindResource("StrThemeLight") as string ?? "Light";
                 ThemeLabel.Text = " " + (_isDark ? dark : light);
+                (DataContext as ViewModels.MainViewModel)?.OnLanguageChanged();
             }
         }
     }
@@ -376,12 +450,25 @@ public partial class MainWindow : Window
         }
 
         // Active language, merged ON TOP of the fallback base so its keys win the lookup.
-        // When the active language IS en-US, the base already provides every key; we still
-        // merge it on top so the resolution order is uniform and switching back works.
-        var newLang = new ResourceDictionary
+        // If _currentLang is invalid or missing (e.g. corrupt config), safely fall back to en-US
+        // rather than throwing an unhandled IOException during startup.
+        ResourceDictionary newLang;
+        try
         {
-            Source = new Uri($"Langs/{_currentLang}.xaml", UriKind.Relative)
-        };
+            newLang = new ResourceDictionary
+            {
+                Source = new Uri($"Langs/{_currentLang}.xaml", UriKind.Relative)
+            };
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "加载语言字典 Langs/{Lang}.xaml 失败，回退至 {Fallback}", _currentLang, FallbackLang);
+            _currentLang = FallbackLang;
+            newLang = new ResourceDictionary
+            {
+                Source = new Uri($"Langs/{FallbackLang}.xaml", UriKind.Relative)
+            };
+        }
 
         if (_langDict != null && merged.Contains(_langDict))
             merged[merged.IndexOf(_langDict)] = newLang;
@@ -404,11 +491,18 @@ public partial class MainWindow : Window
 
     private void Hyperlink_RequestNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
     {
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        try
         {
-            FileName = e.Uri.AbsoluteUri,
-            UseShellExecute = true
-        });
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = e.Uri.AbsoluteUri,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "无法打开链接: {Uri}", e.Uri?.AbsoluteUri);
+        }
         e.Handled = true;
     }
 

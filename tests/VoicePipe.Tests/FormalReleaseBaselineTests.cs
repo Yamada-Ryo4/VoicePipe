@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Xunit;
 
 namespace VoicePipe.Tests;
@@ -24,10 +25,11 @@ public sealed class FormalReleaseBaselineTests
 
     private static readonly HashSet<string> ReferenceRecoverySources = new(StringComparer.Ordinal)
     {
-        "AecDiagnostics.cs", "AudioMixEngine.cs", "MicrophoneFrameProcessor.cs",
-        "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs", "RenderReferenceModels.cs",
-        "SpeexAecProcessor.cs", "SystemRenderReferenceManager.cs",
-        "TimestampedWasapiCapture.cs"
+        "AecDiagnostics.cs", "AecOutputTransition.cs", "AudioLifecycleGate.cs", "AudioMixEngine.cs",
+        "EndpointMetadataReader.cs", "LoopbackCapturer.cs", "MicCapturer.cs", "MicrophoneFrameProcessor.cs",
+        "MonitorOutput.cs", "PeakMonitor.cs", "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs",
+        "RenderReferenceModels.cs", "RingBuffer.cs", "SpeexAecProcessor.cs", "SystemRenderReferenceManager.cs",
+        "TimestampedWasapiCapture.cs", "VirtualMicWriter.cs", "WebRtcAecProcessor.cs"
     };
 
     [Fact]
@@ -57,7 +59,7 @@ public sealed class FormalReleaseBaselineTests
     }
 
     [Fact]
-    public void WithdrawnAudioExperimentsAreAbsentFromMainSourcesAndVersionIs156()
+    public void WithdrawnAudioExperimentsAreAbsentAndVersionAndPackagingGuardsMatch157()
     {
         string root = FindRepositoryRoot();
         string sourceRoot = Path.Combine(root, "src", "VoicePipe");
@@ -70,10 +72,59 @@ public sealed class FormalReleaseBaselineTests
         Assert.DoesNotContain("DiagnosticLogCadence", source, StringComparison.Ordinal);
         Assert.DoesNotContain("BackgroundWorkPolicy", source, StringComparison.Ordinal);
 
-        string project = File.ReadAllText(Path.Combine(sourceRoot, "VoicePipe.csproj"));
-        Assert.Contains("<Version>1.2.56</Version>", project, StringComparison.Ordinal);
-        Assert.Contains("<AssemblyVersion>1.2.56.0</AssemblyVersion>", project, StringComparison.Ordinal);
-        Assert.Contains("<FileVersion>1.2.56.0</FileVersion>", project, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(sourceRoot, "Audio", "DeepFilterNetFrameProcessor.cs")));
+        Assert.False(File.Exists(Path.Combine(sourceRoot, "Audio", "RnnoiseFrameProcessor.cs")));
+
+        string projectPath = Path.Combine(sourceRoot, "VoicePipe.csproj");
+        var projectXml = XDocument.Load(projectPath);
+        string? version = projectXml.Descendants("Version").FirstOrDefault()?.Value;
+        string? asmVersion = projectXml.Descendants("AssemblyVersion").FirstOrDefault()?.Value;
+        string? fileVersion = projectXml.Descendants("FileVersion").FirstOrDefault()?.Value;
+        Assert.Equal("1.2.57", version);
+        Assert.Equal("1.2.57.0", asmVersion);
+        Assert.Equal("1.2.57.0", fileVersion);
+
+        string[] requiredNativeAssets =
+        {
+            @"native\speexdsp.dll",
+            @"native\deepfilter.dll",
+            @"native\vcruntime140.dll",
+            @"native\DeepFilterNet3_onnx.tar.gz",
+            @"native\DEEPFILTERNET_NOTICE.txt",
+        };
+        var noneItems = projectXml.Descendants("None").ToList();
+        var verifyTarget = projectXml.Descendants("Target")
+            .FirstOrDefault(t => string.Equals(t.Attribute("Name")?.Value, "VerifyRequiredNativeAssets", StringComparison.Ordinal));
+        Assert.NotNull(verifyTarget);
+        var errorConditions = verifyTarget!.Elements("Error")
+            .Select(e => e.Attribute("Condition")?.Value ?? "")
+            .ToList();
+        foreach (string asset in requiredNativeAssets)
+        {
+            var item = noneItems.FirstOrDefault(n => string.Equals(n.Attribute("Include")?.Value, asset, StringComparison.Ordinal));
+            Assert.NotNull(item);
+            Assert.Equal("PreserveNewest", item!.Element("CopyToOutputDirectory")?.Value);
+            Assert.Equal("PreserveNewest", item.Element("CopyToPublishDirectory")?.Value);
+            Assert.Contains(errorConditions, c => c.Contains($"!Exists('{asset}')", StringComparison.Ordinal));
+        }
+
+        string[] activeIssLines = File.ReadAllLines(Path.Combine(root, "VoicePipe.iss"))
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0 && !l.StartsWith(';'))
+            .ToArray();
+        string activeIss = string.Join("\n", activeIssLines);
+
+        Assert.Contains("#define AppVersion   \"1.2.57\"", activeIss, StringComparison.Ordinal);
+        Assert.Contains("Excludes: \"logs\\*,rnnoise.dll\"", activeIss, StringComparison.Ordinal);
+        Assert.DoesNotContain("Excludes: \"logs\\*;rnnoise.dll\"", activeIss, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrivilegesRequiredOverridesAllowed", activeIss, StringComparison.Ordinal);
+        Assert.Contains("FileExists(PublishAbs + \"\\rnnoise.dll\")", activeIss, StringComparison.Ordinal);
+        Assert.Contains("FileExists(PublishAbs + \"\\DEEPFILTERNET_NOTICE.txt\")", activeIss, StringComparison.Ordinal);
+        Assert.Contains("FileExists(PublishAbs + \"\\webrtc-apm.dll\")", activeIss, StringComparison.Ordinal);
+        Assert.Contains("GetVersionNumbersString(PublishAbs + \"\\\" + AppExeName)", activeIss, StringComparison.Ordinal);
+        Assert.Contains("GetVersionNumbersString(PublishAbs + \"\\VoicePipe.dll\")", activeIss, StringComparison.Ordinal);
+        Assert.True(activeIssLines.Count(l => l.StartsWith("#error ", StringComparison.Ordinal)) >= 5,
+            "VoicePipe.iss must enforce active (non-commented) #error guards for binaries, native assets, notice/webrtc-apm, rnnoise, and exact versions.");
     }
 
     private static string FindRepositoryRoot()
