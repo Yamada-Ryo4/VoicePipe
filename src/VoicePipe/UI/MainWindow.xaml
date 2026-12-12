@@ -4,9 +4,15 @@
         xmlns:vm="clr-namespace:VoicePipe.ViewModels"
         xmlns:ui="clr-namespace:VoicePipe.UI"
         xmlns:tb="http://www.hardcodet.net/taskbar"
-        Title="VoicePipe" Height="900" Width="1250"
-        MinHeight="680" MinWidth="900"
+        Title="VoicePipe" Height="744" Width="1040"
+        MinHeight="580" MinWidth="840"
         Background="{DynamicResource BgDeepBrush}"
+        FontFamily="{DynamicResource AppFontFamily}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        TextOptions.TextHintingMode="Fixed"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanResize"
         Closing="Window_Closing"
@@ -16,34 +22,47 @@
         <vm:MainViewModel/>
     </Window.DataContext>
 
-    <!-- ContextMenu 挂在 Window 上才能在任何位置右键弹出 -->
+    <!-- 右键菜单：无边框 10=6+4 同心浮层（阴影与文字层分离，保留 ClearType 抗锯齿） -->
     <Window.ContextMenu>
         <ContextMenu>
             <ContextMenu.Template>
                 <ControlTemplate TargetType="ContextMenu">
-                    <!-- 圆角 + 阴影的现代卡片样式，替代系统默认带槽的老式菜单 -->
-                    <Border Background="{DynamicResource BgCardBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                            CornerRadius="8" Padding="4" SnapsToDevicePixels="True">
-                        <Border.Effect>
-                            <DropShadowEffect Color="#000000" BlurRadius="14" ShadowDepth="2" Opacity="0.5"/>
-                        </Border.Effect>
-                        <StackPanel IsItemsHost="True"/>
-                    </Border>
+                    <Grid SnapsToDevicePixels="True" UseLayoutRounding="True"
+                          TextOptions.TextFormattingMode="Ideal"
+                          TextOptions.TextRenderingMode="ClearType"
+                          TextOptions.TextHintingMode="Fixed">
+                        <Border Background="{DynamicResource BgPopoverBrush}" CornerRadius="10" IsHitTestVisible="False">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Opacity="0.28"/>
+                            </Border.Effect>
+                        </Border>
+                        <Border Background="{DynamicResource BgPopoverBrush}"
+                                RenderOptions.ClearTypeHint="Enabled"
+                                CornerRadius="10" Padding="4">
+                            <StackPanel IsItemsHost="True"/>
+                        </Border>
+                    </Grid>
                 </ControlTemplate>
             </ContextMenu.Template>
             <MenuItem Click="OpenConsole_Click" Foreground="{DynamicResource TextPrimaryBrush}"
-                      FontFamily="Segoe UI" FontSize="12.5">
+                      FontFamily="{DynamicResource AppFontFamily}" FontSize="12.5">
                 <MenuItem.Template>
                     <ControlTemplate TargetType="MenuItem">
-                        <Border x:Name="Bd" Background="Transparent" CornerRadius="5" Padding="12,8">
+                        <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="8,8">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="🖥" FontSize="13" Margin="0,0,9,0" VerticalAlignment="Center"/>
-                                <TextBlock Text="{DynamicResource StrOpenConsole}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="{DynamicResource IconTerminal}"
+                                              Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="{DynamicResource StrNavLogs}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgPanelBrush}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgHoverBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -52,14 +71,13 @@
         </ContextMenu>
     </Window.ContextMenu>
 
-    <Grid Background="Transparent">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+    <Grid Background="{DynamicResource BgDeepBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
 
-        <!-- ── 系统托盘图标（缩托盘后常驻，双击还原，右键菜单显示/退出）── -->
+        <!-- ── 系统托盘图标 ── -->
         <tb:TaskbarIcon x:Name="TrayIcon"
                         ToolTipText="VoicePipe"
                         TrayMouseDoubleClick="Tray_Restore">
@@ -71,1229 +89,1321 @@
             </tb:TaskbarIcon.ContextMenu>
         </tb:TaskbarIcon>
 
-        <!-- ══════════════ HEADER ══════════════ -->
-        <Border Grid.Row="0" Background="{DynamicResource BgDeepBrush}"
-                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1"
-                Padding="28,18,28,14">
+        <!-- ══════════════ LEFT SIDEBAR（无边框静区面块，200px ↔ 64px 阻尼收放）══════════════ -->
+        <Border x:Name="SidebarHost" Grid.Column="0" Width="200"
+                Background="{DynamicResource BgSidebarBrush}"
+                Padding="12,16,12,16" ClipToBounds="True">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
 
-                <StackPanel Grid.Column="0">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
-                        <TextBlock FontSize="22" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">VoicePipe</TextBlock>
-                        <TextBlock Text="v1.2.57" FontSize="11" Foreground="{DynamicResource TextSecBrush}"
-                                   VerticalAlignment="Bottom" Margin="8,0,0,4"/>
-                    </StackPanel>
-                    <TextBlock Text="{DynamicResource StrSubtitle}"
-                               Foreground="{DynamicResource TextSecBrush}"
-                               FontSize="11" Margin="0,3,0,0"/>
+                <!-- Brand Header（官方 Logo + 品牌名 + 安静无框等宽版本号） -->
+                <Grid x:Name="SidebarBrandHeader" Grid.Row="0" Margin="4,0,4,24">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="SidebarLogoBox" Grid.Column="0" Width="28" Height="28" CornerRadius="6" ClipToBounds="True" VerticalAlignment="Center">
+                        <Image Source="pack://application:,,,/VoicePipe;component/assets/logo_mark.png"
+                               Width="28" Height="28" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </Border>
+                    <TextBlock x:Name="SidebarBrandTitle" Grid.Column="1" Text="VoicePipe"
+                               FontSize="14.5" FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    <TextBlock x:Name="SidebarBrandVersion" Grid.Column="2"
+                               Text="{Binding AppVersion}"
+                               Style="{DynamicResource TabularNumberText}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               VerticalAlignment="Center" Margin="8,0,0,0"/>
+                </Grid>
+
+                <!-- Primary Navigation -->
+                <StackPanel Grid.Row="1">
+                    <Button x:Name="NavMixerBtn" Style="{DynamicResource SidebarNavButton}"
+                            Background="{DynamicResource BgSecondaryBrush}"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            Click="NavMixer_Click" Margin="0,0,0,4"
+                            ToolTip="{DynamicResource StrNavMixer}">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="16" Height="16" VerticalAlignment="Center">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{DynamicResource IconMixer}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="NavMixerLabel" Text="{DynamicResource StrNavMixer}"
+                                       FontSize="13" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="NavSettingsBtn" Style="{DynamicResource SidebarNavButton}"
+                            Click="NavSettings_Click" Margin="0,0,0,4"
+                            ToolTip="{DynamicResource StrSettings}">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="16" Height="16" VerticalAlignment="Center">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{DynamicResource IconSettings}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="NavSettingsLabel" Text="{DynamicResource StrSettings}"
+                                       FontSize="13" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="NavLogsBtn" Style="{DynamicResource SidebarNavButton}"
+                            Click="NavLogs_Click"
+                            ToolTip="{DynamicResource StrNavLogs}">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="16" Height="16" VerticalAlignment="Center">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{DynamicResource IconTerminal}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="NavLogsLabel" Text="{DynamicResource StrNavLogs}"
+                                       FontSize="13" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,20,0">
-                    <Ellipse Width="8" Height="8" Margin="0,0,6,0">
-                        <Ellipse.Fill>
-                            <SolidColorBrush Color="{Binding IsCableAvailable, Converter={x:Static ui:BoolToColorConverter.Instance}}"/>
-                        </Ellipse.Fill>
-                    </Ellipse>
-                    <TextBlock FontSize="11" Foreground="{DynamicResource TextSecBrush}">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock">
-                                <Setter Property="Text" Value="VB-Cable ✗"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
-                                        <Setter Property="Text" Value="VB-Cable ✓"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
-                </StackPanel>
-
-                <Border Grid.Column="2" CornerRadius="14"
-                        BorderBrush="{DynamicResource TextSecBrush}" BorderThickness="1"
-                        Background="{DynamicResource BgCardBrush}"
-                        VerticalAlignment="Center" Margin="0,0,10,0" Cursor="Hand"
-                        MouseLeftButtonUp="ToggleTheme_Click" Padding="12,6">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock x:Name="ThemeIcon" Text="🌙" FontSize="13" VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,4,0"/>
-                        <TextBlock x:Name="ThemeLabel" Text="{DynamicResource StrThemeDark}" FontSize="12"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                </Border>
-
-                <Border Grid.Column="3" CornerRadius="14"
-                        BorderBrush="{DynamicResource TextSecBrush}" BorderThickness="1"
-                        Background="{DynamicResource BgCardBrush}"
-                        VerticalAlignment="Center" Margin="10,0,0,0" Cursor="Hand"
-                        MouseLeftButtonUp="ToggleSettings_Click" Padding="10,6"
-                        ToolTip="{DynamicResource StrSettings}">
-                    <TextBlock x:Name="SettingsIcon" Text="⚙" FontSize="14" VerticalAlignment="Center"
-                               Foreground="{DynamicResource TextPrimaryBrush}"/>
-                </Border>
-            </Grid>
-        </Border>
-
-        <!-- ══════════════ MAIN CONTENT ══════════════ -->
-        <!-- VerticalScrollBarVisibility=Visible：常显滚动条，使内容区宽度恒定。
-             否则展开卡片导致内容变高、滚动条 Auto 出现时会让内容区缩 6px，所有滑块 thumb 跟着抖一下。 -->
-        <ScrollViewer x:Name="MainContentView" Grid.Row="1" VerticalScrollBarVisibility="Visible" Padding="0,0,2,0"
-                      PanningMode="VerticalOnly"
-                      RenderTransformOrigin="0.5,0.5">
-            <ScrollViewer.RenderTransform>
-                <TranslateTransform x:Name="MainContentTransform" X="0"/>
-            </ScrollViewer.RenderTransform>
-            <StackPanel Margin="24,20,24,20">
-
-                <!-- ── App 音频源 ── -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrAppAudioSource}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,10"/>
-
-                        <ComboBox ItemsSource="{Binding Processes}"
-                                  SelectedItem="{Binding SelectedProcess}"
-                                  Height="36" FontSize="12"
-                                  Foreground="{DynamicResource TextPrimaryBrush}"
-                                  Background="{DynamicResource BgCardBrush}">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <Grid Margin="2,3" MinWidth="300">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="70"/>
-                                            <ColumnDefinition Width="45"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Name}" Foreground="{DynamicResource TextPrimaryBrush}"
-                                                       FontSize="12" VerticalAlignment="Center"/>
-                                            <TextBlock Text="{DynamicResource StrPid}" FontSize="10"
-                                                       Foreground="{DynamicResource TextSecBrush}"
-                                                       VerticalAlignment="Center" Margin="8,0,0,0"/>
-                                            <TextBlock Text="{Binding Pid}" FontSize="10"
-                                                       Foreground="{DynamicResource TextSecBrush}"
-                                                       VerticalAlignment="Center" Margin="2,0,0,0"/>
-                                        </StackPanel>
-                                        <Grid Grid.Column="1" VerticalAlignment="Center" Margin="6,0">
-                                            <Rectangle Height="4" Fill="{DynamicResource BorderBrush}" RadiusX="2" RadiusY="2"/>
-                                            <Rectangle Height="4" RadiusX="2" RadiusY="2"
-                                                       HorizontalAlignment="Left"
-                                                       Fill="{Binding PeakLevel, Converter={x:Static ui:PeakToClipBrushConverter.Instance}}">
-                                                <Rectangle.Width>
-                                                    <Binding Path="PeakLevel" Converter="{x:Static ui:PeakToWidthConverter.Instance}"
-                                                             ConverterParameter="60"/>
-                                                </Rectangle.Width>
-                                            </Rectangle>
-                                        </Grid>
-                                        <TextBlock Grid.Column="2"
-                                                   Text="{Binding PeakLevel, StringFormat={}{0:P0}}"
-                                                   Foreground="{DynamicResource TextSecBrush}"
-                                                   FontSize="10" HorizontalAlignment="Right"
-                                                   VerticalAlignment="Center"/>
-                                    </Grid>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-                </Border>
-
-                <!-- ── 麦克风输入 ── -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,16">
-                    <StackPanel>
-                        <!-- 标题行：左侧标题 / 右侧"停止保留直通"开关（与波形预览的频谱开关、降噪开关风格一致） -->
-                        <Grid Margin="0,0,0,10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrMicrophoneInput}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{DynamicResource StrMicPassthrough}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"
-                                       ToolTip="{DynamicResource StrMicPassthroughTooltip}"/>
-                            <CheckBox Grid.Column="2" IsChecked="{Binding MicPassthrough, Mode=TwoWay}"
-                                      VerticalAlignment="Center"
-                                      ToolTip="{DynamicResource StrMicPassthroughTooltip}"/>
-                        </Grid>
-
-                        <ComboBox ItemsSource="{Binding MicDevices}"
-                                  SelectedItem="{Binding SelectedMic}"
-                                  Height="36" FontSize="12"
-                                  DropDownOpened="MicCombo_DropDownOpened"
-                                  DropDownClosed="MicCombo_DropDownClosed"
-                                  Foreground="{DynamicResource TextPrimaryBrush}"
-                                  Background="{DynamicResource BgCardBrush}">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate>
-                                    <Grid Margin="2,3" MinWidth="300">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="70"/>
-                                            <ColumnDefinition Width="45"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="{Binding Name}" Foreground="{DynamicResource TextPrimaryBrush}"
-                                                   FontSize="12" VerticalAlignment="Center"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                        <Grid Grid.Column="1" VerticalAlignment="Center" Margin="6,0">
-                                            <Rectangle Height="4" Fill="{DynamicResource BorderBrush}" RadiusX="2" RadiusY="2"/>
-                                            <Rectangle Height="4" RadiusX="2" RadiusY="2"
-                                                       HorizontalAlignment="Left"
-                                                       Fill="{Binding PeakLevel, Converter={x:Static ui:PeakToClipBrushConverter.Instance}}">
-                                                <Rectangle.Width>
-                                                    <Binding Path="PeakLevel" Converter="{x:Static ui:PeakToWidthConverter.Instance}"
-                                                             ConverterParameter="60"/>
-                                                </Rectangle.Width>
-                                            </Rectangle>
-                                        </Grid>
-                                        <TextBlock Grid.Column="2"
-                                                   Text="{Binding PeakLevel, StringFormat={}{0:P0}}"
-                                                   Foreground="{DynamicResource TextSecBrush}"
-                                                   FontSize="10" HorizontalAlignment="Right"
-                                                   VerticalAlignment="Center"/>
-                                    </Grid>
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </StackPanel>
-                </Border>
-
-                <!-- ── 本地监听（从设置页迁移，可折叠）── -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,12">
-                    <StackPanel>
-                        <!-- 标题行：左侧三角 + 标题 + 右侧开关。整行可点击切换折叠 -->
-                        <Grid Cursor="Hand" Background="Transparent"
-                              MouseLeftButtonUp="ToggleMonitor_Click">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <!-- 旋转三角：折叠 0°(▶) / 展开 90°(▼)，180ms EaseOut -->
-                            <TextBlock Grid.Column="0" Text="▶" FontSize="9"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       VerticalAlignment="Center" Margin="0,0,8,0"
-                                       RenderTransformOrigin="0.5,0.5">
-                                <TextBlock.RenderTransform>
-                                    <RotateTransform Angle="0"/>
-                                </TextBlock.RenderTransform>
+                <!-- Sidebar Footer（无横向分割线，正常态安静退居次级，异常态明确可点） -->
+                <StackPanel Grid.Row="2" Margin="0,16,0,0">
+                    <!-- VB-Cable 状态：无装饰大绿框，统一线性图标，缺失时点击直达修复 -->
+                    <Button x:Name="SidebarCableBtn" Click="SidebarCable_Click"
+                            FocusVisualStyle="{x:Null}"
+                            Height="32" Padding="12,0" Margin="0,0,0,8"
+                            HorizontalContentAlignment="Left" Cursor="Hand"
+                            ToolTip="VB-Audio Virtual Cable">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Bd" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
+                                                    <Setter Property="Background" Value="Transparent"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgHoverBrush}"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="14" Height="14" VerticalAlignment="Center">
+                                <Canvas Width="24" Height="24">
+                                    <Path StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Data" Value="{DynamicResource IconAlertCircle}"/>
+                                                <Setter Property="Stroke" Value="{DynamicResource AccentDangerBrush}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
+                                                        <Setter Property="Data" Value="{DynamicResource IconCheckCircle}"/>
+                                                        <Setter Property="Stroke" Value="{DynamicResource AccentBrush}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="SidebarCableText" FontSize="12" Margin="8,0,0,0" VerticalAlignment="Center">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="{DynamicResource StrCableMissing}"/>
+                                        <Setter Property="Foreground" Value="{DynamicResource AccentDangerBrush}"/>
+                                        <Setter Property="FontWeight" Value="Medium"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding MonitorExpanded}" Value="True">
-                                                <Setter Property="RenderTransform">
-                                                    <Setter.Value>
-                                                        <RotateTransform Angle="90"/>
-                                                    </Setter.Value>
-                                                </Setter>
-                                                <DataTrigger.EnterActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             From="0" To="90" Duration="0:0:0.18">
-                                                                <DoubleAnimation.EasingFunction>
-                                                                    <CubicEase EasingMode="EaseOut"/>
-                                                                </DoubleAnimation.EasingFunction>
-                                                            </DoubleAnimation>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.EnterActions>
-                                                <DataTrigger.ExitActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             From="90" To="0" Duration="0:0:0.18">
-                                                                <DoubleAnimation.EasingFunction>
-                                                                    <CubicEase EasingMode="EaseOut"/>
-                                                                </DoubleAnimation.EasingFunction>
-                                                            </DoubleAnimation>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.ExitActions>
+                                            <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
+                                                <Setter Property="Text" Value="{DynamicResource StrCableReady}"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource TextSecBrush}"/>
+                                                <Setter Property="FontWeight" Value="Normal"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </TextBlock.Style>
                             </TextBlock>
-                            <TextBlock Grid.Column="1" Text="{DynamicResource StrMonitor}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <CheckBox Grid.Column="2" IsChecked="{Binding MonitorEnabled, Mode=TwoWay}"
-                                      VerticalAlignment="Center"
-                                      Foreground="{DynamicResource TextSecBrush}"
-                                      ToolTip="{DynamicResource StrMonitorEnable}"/>
-                        </Grid>
+                        </StackPanel>
+                    </Button>
 
-                        <!-- 子内容：设备选择、音量、子开关、提示。折叠状态由 MonitorExpanded 控制（独立于功能开关），淡入 + 上滑 8px -->
-                        <Grid Margin="0,12,0,0">
-                            <Grid.RenderTransform>
-                                <TranslateTransform Y="-8"/>
-                            </Grid.RenderTransform>
-                            <Grid.Style>
-                                <Style TargetType="Grid">
-                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                    <Setter Property="Opacity" Value="0"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding MonitorExpanded}" Value="True">
-                                            <DataTrigger.EnterActions>
-                                                <BeginStoryboard>
-                                                    <Storyboard>
-                                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="Visibility" Duration="0:0:0">
-                                                            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
-                                                        </ObjectAnimationUsingKeyFrames>
-                                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                                         To="1" Duration="0:0:0.20">
-                                                            <DoubleAnimation.EasingFunction>
-                                                                <CubicEase EasingMode="EaseOut"/>
-                                                            </DoubleAnimation.EasingFunction>
-                                                        </DoubleAnimation>
-                                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
-                                                                         To="0" Duration="0:0:0.24">
-                                                            <DoubleAnimation.EasingFunction>
-                                                                <CubicEase EasingMode="EaseOut"/>
-                                                            </DoubleAnimation.EasingFunction>
-                                                        </DoubleAnimation>
-                                                    </Storyboard>
-                                                </BeginStoryboard>
-                                            </DataTrigger.EnterActions>
-                                            <DataTrigger.ExitActions>
-                                                <BeginStoryboard>
-                                                    <Storyboard>
-                                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                                         To="0" Duration="0:0:0.14"/>
-                                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
-                                                                         To="-8" Duration="0:0:0.14"/>
-                                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="Visibility" BeginTime="0:0:0.14">
-                                                            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Collapsed}"/>
-                                                        </ObjectAnimationUsingKeyFrames>
-                                                    </Storyboard>
-                                                </BeginStoryboard>
-                                            </DataTrigger.ExitActions>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Grid.Style>
-                            <StackPanel>
-                                <!-- 监听输出设备选择 -->
-                                <Grid Margin="0,0,0,10">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="{DynamicResource StrMonitorDevice}"
-                                               VerticalAlignment="Center" FontSize="12" Margin="0,0,12,0"
-                                               Foreground="{DynamicResource TextSecBrush}"/>
-                                    <ComboBox Grid.Column="1" Height="30"
-                                              ItemsSource="{Binding MonitorDevices}"
-                                              SelectedItem="{Binding SelectedMonitorDevice, Mode=TwoWay}"
-                                              DisplayMemberPath="Name"
-                                              Foreground="{DynamicResource TextPrimaryBrush}"
-                                              Background="{DynamicResource BgCardBrush}">
-                                        <ComboBox.ItemContainerStyle>
-                                            <Style TargetType="ComboBoxItem">
-                                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-                                                <Setter Property="Background" Value="{DynamicResource BgCardBrush}"/>
-                                            </Style>
-                                        </ComboBox.ItemContainerStyle>
-                                    </ComboBox>
-                                </Grid>
-                                <!-- 监听音量 -->
-                                <Grid Margin="0,0,0,10">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="50"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="{DynamicResource StrMonitorVolume}"
-                                               VerticalAlignment="Center" FontSize="12" Margin="0,0,12,0"
-                                               Foreground="{DynamicResource TextSecBrush}"/>
-                                    <ui:SmoothSlider Grid.Column="1" Value="{Binding MonitorGain, Mode=TwoWay}"
-                                            Minimum="0" Maximum="2" VerticalAlignment="Center"/>
-                                    <TextBlock Grid.Column="2" Text="{Binding MonitorGain, StringFormat={}{0:P0}}"
-                                               Foreground="{DynamicResource TextPrimaryBrush}"
-                                               HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
-                                </Grid>
-                                <CheckBox IsChecked="{Binding MonitorApp, Mode=TwoWay}"
-                                          Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,8">
-                                    <TextBlock Text="{DynamicResource StrMonitorApp}"/>
-                                </CheckBox>
-                                <CheckBox IsChecked="{Binding MonitorMic, Mode=TwoWay}"
-                                          Foreground="{DynamicResource TextPrimaryBrush}">
-                                    <TextBlock Text="{DynamicResource StrMonitorMic}"/>
-                                </CheckBox>
-                                <TextBlock Text="{DynamicResource StrMonitorHint}"
-                                           Foreground="{DynamicResource TextSecBrush}"
-                                           FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
-                            </StackPanel>
-                        </Grid>
-                    </StackPanel>
-                </Border>
-
-                <!-- ── 音量控制 ── -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,16">
-                    <Grid>
+                    <!-- Theme toggle + Sidebar collapse（展开并排，收起自动垂直堆叠，零挤压、零漏点） -->
+                    <Grid x:Name="SidebarFooterActions">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
-
-                        <Grid Grid.Row="0" Margin="0,0,0,16">
-                            <TextBlock Text="{DynamicResource StrVolumeControl}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <TextBlock Text="↺" FontSize="14" Cursor="Hand"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center"
-                                       ToolTip="Reset to default"
-                                       MouseLeftButtonUp="ResetVolume_Click"/>
-                        </Grid>
-
-                        <Grid Grid.Row="1" Margin="0,0,0,12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="80"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="50"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrAppAudio}"
-                                       VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecBrush}"/>
-                            <ui:SmoothSlider Grid.Column="1" Value="{Binding AppGain, Mode=TwoWay}"
-                                    Minimum="0" Maximum="2" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="2" Text="{Binding AppGain, StringFormat={}{0:P0}}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
-                        </Grid>
-
-                        <Grid Grid.Row="2">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="80"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="50"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrMicrophone}"
-                                       VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecBrush}"/>
-                            <ui:SmoothSlider Grid.Column="1" Value="{Binding MicGain, Mode=TwoWay}"
-                                    Minimum="0" Maximum="3" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="2" Text="{Binding MicGain, StringFormat={}{0:P0}}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
-                        </Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="ThemeToggleBtn" Grid.Row="0" Grid.Column="0" Style="{DynamicResource SubtleButton}"
+                                HorizontalContentAlignment="Left" Height="32" Padding="12,0"
+                                Click="ToggleTheme_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center">
+                                    <Canvas Width="24" Height="24">
+                                        <Path x:Name="ThemePath"
+                                              Data="{DynamicResource IconMoon}"
+                                              Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock x:Name="ThemeLabel" Text="{DynamicResource StrThemeDark}"
+                                           FontSize="12.5" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="SidebarCollapseBtn" Grid.Row="0" Grid.Column="1" Style="{DynamicResource SubtleButton}"
+                                Width="32" Height="32" Padding="0" Margin="4,0,0,0"
+                                Click="ToggleSidebar_Click" ToolTip="{DynamicResource StrToggleSidebarTooltip}">
+                            <Viewbox Width="14" Height="14">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="{DynamicResource IconPanelLeft}"
+                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
                     </Grid>
-                </Border>
+                </StackPanel>
+            </Grid>
+        </Border>
 
-                <!-- ── 降噪（RNNoise 神经网络人声降噪，仅作用于麦克风路径，不影响 App 音频）── -->
-                <!-- 主页位置：紧跟音量控制，便于用户在开始混音前/中临时调整 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,12">
-                    <StackPanel>
-                        <Grid Cursor="Hand" Background="Transparent"
-                              MouseLeftButtonUp="ToggleNoiseGate_Click">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <!-- 旋转三角：折叠 0°(▶) / 展开 90°(▼)，180ms EaseOut -->
-                            <TextBlock Grid.Column="0" Text="▶" FontSize="9"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       VerticalAlignment="Center" Margin="0,0,8,0"
-                                       RenderTransformOrigin="0.5,0.5">
-                                <TextBlock.RenderTransform>
-                                    <RotateTransform Angle="0"/>
-                                </TextBlock.RenderTransform>
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding NoiseGateExpanded}" Value="True">
-                                                <Setter Property="RenderTransform">
-                                                    <Setter.Value>
-                                                        <RotateTransform Angle="90"/>
-                                                    </Setter.Value>
-                                                </Setter>
-                                                <DataTrigger.EnterActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             From="0" To="90" Duration="0:0:0.18">
-                                                                <DoubleAnimation.EasingFunction>
-                                                                    <CubicEase EasingMode="EaseOut"/>
-                                                                </DoubleAnimation.EasingFunction>
-                                                            </DoubleAnimation>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.EnterActions>
-                                                <DataTrigger.ExitActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             From="90" To="0" Duration="0:0:0.18">
-                                                                <DoubleAnimation.EasingFunction>
-                                                                    <CubicEase EasingMode="EaseOut"/>
-                                                                </DoubleAnimation.EasingFunction>
-                                                            </DoubleAnimation>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </DataTrigger.ExitActions>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                            <TextBlock Grid.Column="1" Text="{DynamicResource StrNoiseGate}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <CheckBox Grid.Column="2" IsChecked="{Binding NoiseGateEnabled, Mode=TwoWay}"
-                                      Foreground="{DynamicResource TextSecBrush}"
-                                      ToolTip="{DynamicResource StrNoiseGateTooltip}"/>
-                        </Grid>
+        <!-- ══════════════ RIGHT WORKSPACE ══════════════ -->
+        <Grid Grid.Column="1" Background="{DynamicResource BgDeepBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-                        <!-- 强度滑块由独立卡片折叠态 NoiseGateExpanded 控制（与降噪开关解耦）。
-                             用 DataTrigger 配 Storyboard 做淡入 + 上滑 8px 展开动画，
-                             隐藏时先动画再设 Collapsed（避免动画被瞬间裁剪掉）。 -->
-                        <Grid Margin="0,12,0,0">
-                            <Grid.RenderTransform>
-                                <TranslateTransform Y="-8"/>
-                            </Grid.RenderTransform>
-                            <Grid.Style>
-                                <Style TargetType="Grid">
-                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                    <Setter Property="Opacity" Value="0"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding NoiseGateExpanded}" Value="True">
-                                            <DataTrigger.EnterActions>
-                                                <BeginStoryboard>
-                                                    <Storyboard>
-                                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="Visibility" Duration="0:0:0">
-                                                            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
-                                                        </ObjectAnimationUsingKeyFrames>
-                                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                                         To="1" Duration="0:0:0.20">
-                                                            <DoubleAnimation.EasingFunction>
-                                                                <CubicEase EasingMode="EaseOut"/>
-                                                            </DoubleAnimation.EasingFunction>
-                                                        </DoubleAnimation>
-                                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
-                                                                         To="0" Duration="0:0:0.24">
-                                                            <DoubleAnimation.EasingFunction>
-                                                                <CubicEase EasingMode="EaseOut"/>
-                                                            </DoubleAnimation.EasingFunction>
-                                                        </DoubleAnimation>
-                                                    </Storyboard>
-                                                </BeginStoryboard>
-                                            </DataTrigger.EnterActions>
-                                            <DataTrigger.ExitActions>
-                                                <BeginStoryboard>
-                                                    <Storyboard>
-                                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                                         To="0" Duration="0:0:0.14"/>
-                                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
-                                                                         To="-8" Duration="0:0:0.14"/>
-                                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="Visibility" BeginTime="0:0:0.14">
-                                                            <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Collapsed}"/>
-                                                        </ObjectAnimationUsingKeyFrames>
-                                                    </Storyboard>
-                                                </BeginStoryboard>
-                                            </DataTrigger.ExitActions>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Grid.Style>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="80"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="50"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrDenoiseStrength}"
-                                       VerticalAlignment="Center" FontSize="12"
-                                       Foreground="{DynamicResource TextSecBrush}"/>
-                            <ui:SmoothSlider Grid.Column="1" Value="{Binding DenoiseStrength, Mode=TwoWay}"
-                                    Minimum="0" Maximum="1" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="2" Text="{Binding DenoiseStrength, StringFormat={}{0:P0}}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"/>
-                        </Grid>
+            <!-- ══ VIEW 1: 混音台（严格 24px 外缘 + 16px 卡片圆角/内边距 + 同一列严丝合缝共左缘）══ -->
+            <ScrollViewer x:Name="MainContentView" Grid.Row="0"
+                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          PanningMode="VerticalOnly">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="MainContentTransform" X="0"/>
+                </ScrollViewer.RenderTransform>
 
+                <StackPanel Margin="24">
+                    <!-- Page Header（保留标题与简洁副标题） -->
+                    <StackPanel Margin="0,0,0,16">
+                        <TextBlock Text="{DynamicResource StrNavMixer}"
+                                   FontSize="18" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                        <TextBlock Text="{DynamicResource StrSubtitle}"
+                                   FontSize="12.5" Foreground="{DynamicResource TextSecBrush}" Margin="0,4,0,0"/>
                     </StackPanel>
-                </Border>
 
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,12">
-                    <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <ToggleButton x:Name="AecDetailsToggle" Grid.Column="0" IsChecked="False"
-                                          Content="{DynamicResource StrEchoCancellation}"
-                                          Foreground="{DynamicResource TextPrimaryBrush}"
-                                          FontSize="13" FontWeight="SemiBold" Cursor="Hand"
-                                          HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center">
-                                <ToggleButton.Template>
-                                    <ControlTemplate TargetType="ToggleButton">
-                                        <Border Background="Transparent" Padding="0,4,8,4">
-                                            <Grid>
+                    <!-- Balanced Two-Column Grid（16px 栏距） -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.05*"/>
+                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="0.95*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- LEFT COLUMN: Audio Source, Microphone, Volume, Local Monitor -->
+                        <StackPanel Grid.Column="0">
+                            <!-- Card 1: 输入源路由 -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,16" Padding="16">
+                                <StackPanel>
+                                    <!-- App 音频源 -->
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                        <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="{DynamicResource IconMusic}"
+                                                      Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <TextBlock Text="{DynamicResource StrAppAudioSource}"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    </StackPanel>
+
+                                    <ComboBox ItemsSource="{Binding Processes}"
+                                              SelectedItem="{Binding SelectedProcess}"
+                                              Height="36" Margin="0,0,0,16">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Margin="0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="56"/>
+                                                        <ColumnDefinition Width="40"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="{Binding Name}"
+                                                               Foreground="{DynamicResource TextPrimaryBrush}"
+                                                               FontSize="12.5" VerticalAlignment="Center"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                    <Grid Grid.Column="1" VerticalAlignment="Center" Margin="8,0,4,0">
+                                                        <Rectangle Height="6" RadiusX="3" RadiusY="3" Fill="{DynamicResource PeakTrackBrush}"/>
+                                                        <Rectangle Height="6" RadiusX="3" RadiusY="3" HorizontalAlignment="Left"
+                                                                   Fill="{Binding PeakLevel, Converter={x:Static ui:PeakToClipBrushConverter.Instance}}">
+                                                            <Rectangle.Width>
+                                                                <Binding Path="PeakLevel" Converter="{x:Static ui:PeakToWidthConverter.Instance}" ConverterParameter="44"/>
+                                                            </Rectangle.Width>
+                                                        </Rectangle>
+                                                    </Grid>
+                                                    <TextBlock Grid.Column="2" Text="{Binding PeakLevel, StringFormat={}{0:P0}}"
+                                                               Style="{DynamicResource TabularNumberText}"
+                                                               Foreground="{DynamicResource TextSecBrush}"
+                                                               FontSize="11.5"
+                                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+
+                                    <!-- 麦克风输入 -->
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconMic}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="{DynamicResource StrMicrophoneInput}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="1" Text="{DynamicResource StrMicPassthrough}"
+                                                   Foreground="{DynamicResource TextSecBrush}"
+                                                   FontSize="11.5" VerticalAlignment="Center" Margin="0,0,8,0"
+                                                   ToolTip="{DynamicResource StrMicPassthroughTooltip}"/>
+                                        <CheckBox Grid.Column="2" IsChecked="{Binding MicPassthrough, Mode=TwoWay}"
+                                                  VerticalAlignment="Center"
+                                                  ToolTip="{DynamicResource StrMicPassthroughTooltip}"/>
+                                    </Grid>
+
+                                    <ComboBox ItemsSource="{Binding MicDevices}"
+                                              SelectedItem="{Binding SelectedMic}"
+                                              Height="36"
+                                              DropDownOpened="MicCombo_DropDownOpened"
+                                              DropDownClosed="MicCombo_DropDownClosed">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Margin="0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="56"/>
+                                                        <ColumnDefinition Width="40"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="{Binding Name}"
+                                                               Foreground="{DynamicResource TextPrimaryBrush}"
+                                                               FontSize="12.5" VerticalAlignment="Center"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                    <Grid Grid.Column="1" VerticalAlignment="Center" Margin="8,0,4,0">
+                                                        <Rectangle Height="6" RadiusX="3" RadiusY="3" Fill="{DynamicResource PeakTrackBrush}"/>
+                                                        <Rectangle Height="6" RadiusX="3" RadiusY="3" HorizontalAlignment="Left"
+                                                                   Fill="{Binding PeakLevel, Converter={x:Static ui:PeakToClipBrushConverter.Instance}}">
+                                                            <Rectangle.Width>
+                                                                <Binding Path="PeakLevel" Converter="{x:Static ui:PeakToWidthConverter.Instance}" ConverterParameter="44"/>
+                                                            </Rectangle.Width>
+                                                        </Rectangle>
+                                                    </Grid>
+                                                    <TextBlock Grid.Column="2" Text="{Binding PeakLevel, StringFormat={}{0:P0}}"
+                                                               Style="{DynamicResource TabularNumberText}"
+                                                               Foreground="{DynamicResource TextSecBrush}"
+                                                               FontSize="11.5"
+                                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Card 2: 音量控制 -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,16" Padding="16">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,12">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconVolume}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="{DynamicResource StrVolumeControl}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Button Style="{DynamicResource SubtleButton}" HorizontalAlignment="Right"
+                                                Width="28" Height="28" Padding="0"
+                                                ToolTip="{DynamicResource StrResetVolumeTooltip}" Click="ResetVolume_Click">
+                                            <Viewbox Width="14" Height="14">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconReset}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                        </Button>
+                                    </Grid>
+
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="84"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="48"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{DynamicResource StrAppAudio}"
+                                                   VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource TextSecBrush}"/>
+                                        <ui:SmoothSlider Grid.Column="1" Style="{DynamicResource VrcxSliderStyle}"
+                                                         Value="{Binding AppGain, Mode=TwoWay}"
+                                                         Minimum="0" Maximum="2" VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding AppGain, StringFormat={}{0:P0}}"
+                                                   Style="{DynamicResource TabularNumberText}"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" FontWeight="Medium"/>
+                                    </Grid>
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="84"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="48"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{DynamicResource StrMicrophone}"
+                                                   VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource TextSecBrush}"/>
+                                        <ui:SmoothSlider Grid.Column="1" Style="{DynamicResource VrcxSliderStyle}"
+                                                         Value="{Binding MicGain, Mode=TwoWay}"
+                                                         Minimum="0" Maximum="3" VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding MicGain, StringFormat={}{0:P0}}"
+                                                   Style="{DynamicResource TabularNumberText}"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" FontWeight="Medium"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Card 3: 本地监听（折叠箭头右置，[图标]标题左缘与上方卡片严丝合缝） -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Padding="16">
+                                <StackPanel>
+                                    <Grid Cursor="Hand" Background="Transparent" MouseLeftButtonUp="ToggleMonitor_Click">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconHeadphones}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="{DynamicResource StrMonitor}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Viewbox x:Name="MonitorChevron" Grid.Column="1" Width="14" Height="14"
+                                                 VerticalAlignment="Center" Margin="0,0,8,0" RenderTransformOrigin="0.5,0.5">
+                                            <Viewbox.RenderTransform><RotateTransform Angle="0"/></Viewbox.RenderTransform>
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="{DynamicResource IconChevronRight}"
+                                                      Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <CheckBox Grid.Column="2" IsChecked="{Binding MonitorEnabled, Mode=TwoWay}"
+                                                  VerticalAlignment="Center" ToolTip="{DynamicResource StrMonitorEnable}"/>
+                                    </Grid>
+
+                                    <Border x:Name="MonitorCollapseHost" ClipToBounds="True" Visibility="Collapsed">
+                                        <StackPanel Margin="0,12,0,0">
+                                            <Grid Margin="0,0,0,12">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="84"/>
                                                     <ColumnDefinition Width="*"/>
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock x:Name="AecExpandTriangle" Text="&#x25B6;" FontSize="9"
-                                                           Foreground="{DynamicResource TextSecBrush}"
-                                                           VerticalAlignment="Center" Margin="0,0,8,0"
-                                                           RenderTransformOrigin="0.5,0.5">
-                                                    <TextBlock.RenderTransform><RotateTransform Angle="0"/></TextBlock.RenderTransform>
-                                                </TextBlock>
-                                                <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                                                <TextBlock Grid.Column="0" Text="{DynamicResource StrMonitorDevice}"
+                                                           VerticalAlignment="Center" FontSize="12.5"
+                                                           Foreground="{DynamicResource TextSecBrush}"/>
+                                                <ComboBox Grid.Column="1" Height="36"
+                                                          ItemsSource="{Binding MonitorDevices}"
+                                                          SelectedItem="{Binding SelectedMonitorDevice, Mode=TwoWay}"
+                                                          DisplayMemberPath="Name"
+                                                          Foreground="{DynamicResource TextPrimaryBrush}"
+                                                          Background="{DynamicResource BgCardBrush}">
+                                                    <ComboBox.ItemContainerStyle>
+                                                        <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                                            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                                            <Setter Property="Background" Value="{DynamicResource BgCardBrush}"/>
+                                                        </Style>
+                                                    </ComboBox.ItemContainerStyle>
+                                                </ComboBox>
+                                            </Grid>
+                                            <Grid Margin="0,0,0,12">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="84"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="48"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{DynamicResource StrMonitorVolume}"
+                                                           VerticalAlignment="Center" FontSize="12.5"
+                                                           Foreground="{DynamicResource TextSecBrush}"/>
+                                                <ui:SmoothSlider Grid.Column="1" Style="{DynamicResource VrcxSliderStyle}"
+                                                                 Value="{Binding MonitorGain, Mode=TwoWay}"
+                                                                 Minimum="0" Maximum="2" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="2" Text="{Binding MonitorGain, StringFormat={}{0:P0}}"
+                                                           Style="{DynamicResource TabularNumberText}"
+                                                           Foreground="{DynamicResource TextPrimaryBrush}"
+                                                           HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" FontWeight="Medium"/>
+                                            </Grid>
+                                            <WrapPanel Margin="0,0,0,4">
+                                                <CheckBox IsChecked="{Binding MonitorApp, Mode=TwoWay}" Margin="0,0,16,8">
+                                                    <TextBlock Text="{DynamicResource StrMonitorApp}" FontSize="12"/>
+                                                </CheckBox>
+                                                <CheckBox IsChecked="{Binding MonitorMic, Mode=TwoWay}" Margin="0,0,0,8">
+                                                    <TextBlock Text="{DynamicResource StrMonitorMic}" FontSize="12"/>
+                                                </CheckBox>
+                                            </WrapPanel>
+                                            <TextBlock Text="{DynamicResource StrMonitorHint}"
+                                                       Foreground="{DynamicResource TextSecBrush}"
+                                                       FontSize="11.5" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- RIGHT COLUMN: Visualizer, Denoise, Echo Cancellation -->
+                        <StackPanel Grid.Column="2">
+                            <!-- Card 4: 实时波形/频谱（过阻尼移动指示块分段控件，外 10 = 内 6 + 边距 4） -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,16" Padding="16">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconActivity}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="{DynamicResource StrWaveformPreview}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="1" Text="{Binding OutputPeakText}"
+                                                   Style="{DynamicResource TabularNumberText}"
+                                                   HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource TextSecBrush}"
+                                                   FontSize="12" Margin="0,0,12,0"/>
+
+                                        <!-- 滑动过阻尼分段控制器 [波形 | 频谱] -->
+                                        <Border Grid.Column="2" Background="{DynamicResource BgCardBrush}"
+                                                CornerRadius="10" Padding="4">
+                                            <Grid x:Name="VizSegmentTrack">
+                                                <Border x:Name="VizSegmentPill" HorizontalAlignment="Left"
+                                                        Background="{DynamicResource PrimaryBrush}"
+                                                        CornerRadius="6" Height="24" Width="0"/>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <Button x:Name="BtnVizWave" Content="{DynamicResource StrVizWave}"
+                                                            Style="{DynamicResource SegmentItemButton}"
+                                                            Click="SetVizWave_Click" Height="24" Padding="12,0" FontSize="11.5"/>
+                                                    <Button x:Name="BtnVizSpectrum" Content="{DynamicResource StrVizSpectrum}"
+                                                            Style="{DynamicResource SegmentItemButton}"
+                                                            Click="SetVizSpectrum_Click" Height="24" Padding="12,0" FontSize="11.5"/>
+                                                </StackPanel>
                                             </Grid>
                                         </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsChecked" Value="True">
-                                                <Trigger.EnterActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetName="AecExpandTriangle"
-                                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             To="90" Duration="0:0:0.18"/>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </Trigger.EnterActions>
-                                                <Trigger.ExitActions>
-                                                    <BeginStoryboard>
-                                                        <Storyboard>
-                                                            <DoubleAnimation Storyboard.TargetName="AecExpandTriangle"
-                                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
-                                                                             To="0" Duration="0:0:0.18"/>
-                                                        </Storyboard>
-                                                    </BeginStoryboard>
-                                                </Trigger.ExitActions>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
-                                    </ControlTemplate>
-                                </ToggleButton.Template>
-                            </ToggleButton>
-                            <CheckBox Grid.Column="1" IsChecked="{Binding EchoCancellationEnabled, Mode=TwoWay}"
-                                      VerticalAlignment="Center" ToolTip="{DynamicResource StrEchoCancellationTooltip}"/>
-                        </Grid>
-                        <StackPanel x:Name="AecDetailsPanel"
-                                    Visibility="{Binding IsChecked, ElementName=AecDetailsToggle, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
-                        <Grid Margin="0,8,0,0">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <TextBlock Text="{DynamicResource StrAecStatus}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding EchoCancellationStatus}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalAlignment="Center"/>
-                        </Grid>
-                        <Grid Margin="0,6,0,0">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <TextBlock Text="{DynamicResource StrAecBackend}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1" Text="{Binding EchoCancellationBackend}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalAlignment="Center"/>
-                        </Grid>
-                        <Grid Margin="0,8,0,0">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <TextBlock Text="{DynamicResource StrAecReferenceDevice}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                            <ComboBox Grid.Column="1" Height="28"
-                                      ItemsSource="{Binding AecReferenceDevices}"
-                                      SelectedItem="{Binding SelectedAecReferenceDevice, Mode=TwoWay}"
-                                      DisplayMemberPath="Name"
-                                      Foreground="{DynamicResource TextPrimaryBrush}"
-                                      Background="{DynamicResource BgCardBrush}">
-                                <ComboBox.ItemContainerStyle>
-                                    <Style TargetType="ComboBoxItem">
-                                        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource BgCardBrush}"/>
-                                    </Style>
-                                </ComboBox.ItemContainerStyle>
-                            </ComboBox>
-                        </Grid>
-                        <CheckBox Margin="0,8,0,0" Content="{DynamicResource StrAecAllowAggregate}" IsChecked="{Binding AllowAggregateAecReference, Mode=TwoWay}" ToolTip="{DynamicResource StrAecAllowAggregateTooltip}"/>
+                                    </Grid>
+
+                                    <Border CornerRadius="10" Background="{DynamicResource BgCardBrush}"
+                                            ClipToBounds="True" Height="96">
+                                        <Grid>
+                                            <ui:WaveformControl
+                                                WaveformData="{Binding WaveformData}"
+                                                Background="Transparent"
+                                                LineBrush="{DynamicResource VizLineBrush}"
+                                                Visibility="{Binding ShowSpectrum, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}"/>
+                                            <ui:SpectrumControl
+                                                SpectrumData="{Binding SpectrumData}"
+                                                Background="Transparent"
+                                                LineBrush="{DynamicResource VizLineBrush}"
+                                                Visibility="{Binding ShowSpectrum, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Card 5: 麦克风降噪（折叠箭头右置，与 Card 4/6 严格共左缘） -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,16" Padding="16">
+                                <StackPanel>
+                                    <Grid Cursor="Hand" Background="Transparent" MouseLeftButtonUp="ToggleNoiseGate_Click">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="{DynamicResource IconMic}"
+                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock Text="{DynamicResource StrNoiseGate}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Viewbox x:Name="NoiseGateChevron" Grid.Column="1" Width="14" Height="14"
+                                                 VerticalAlignment="Center" Margin="0,0,8,0" RenderTransformOrigin="0.5,0.5">
+                                            <Viewbox.RenderTransform><RotateTransform Angle="0"/></Viewbox.RenderTransform>
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="{DynamicResource IconChevronRight}"
+                                                      Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <CheckBox Grid.Column="2" IsChecked="{Binding NoiseGateEnabled, Mode=TwoWay}"
+                                                  VerticalAlignment="Center" ToolTip="{DynamicResource StrNoiseGateTooltip}"/>
+                                    </Grid>
+
+                                    <Border x:Name="NoiseGateCollapseHost" ClipToBounds="True" Visibility="Collapsed">
+                                        <Grid Margin="0,12,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="84"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="48"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{DynamicResource StrDenoiseStrength}"
+                                                       VerticalAlignment="Center" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextSecBrush}"/>
+                                            <ui:SmoothSlider Grid.Column="1" Style="{DynamicResource VrcxSliderStyle}"
+                                                             Value="{Binding DenoiseStrength, Mode=TwoWay}"
+                                                             Minimum="0" Maximum="1" VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="{Binding DenoiseStrength, StringFormat={}{0:P0}}"
+                                                       Style="{DynamicResource TabularNumberText}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" FontWeight="Medium"/>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Card 6: 消除扬声器回声（完整保留 AecExpanderTests 与 ThemeCompatibilityRegressionTests 契约） -->
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Padding="16">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ToggleButton x:Name="AecDetailsToggle" Grid.Column="0" IsChecked="False"
+                                                      Content="{DynamicResource StrEchoCancellation}"
+                                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                                      FontSize="13" FontWeight="SemiBold" Cursor="Hand"
+                                                      HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center">
+                                            <ToggleButton.Template>
+                                                <ControlTemplate TargetType="ToggleButton">
+                                                    <Border Background="Transparent">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <Viewbox Grid.Column="0" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                <Canvas Width="24" Height="24">
+                                                                    <Path Data="M 2 10 L 2 13 M 6 6 L 6 17 M 10 3 L 10 21 M 14 8 L 14 15 M 18 5 L 18 18 M 22 10 L 22 13"
+                                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                                                </Canvas>
+                                                            </Viewbox>
+                                                            <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                                                            <Viewbox x:Name="AecExpandTriangle" Grid.Column="2" Width="14" Height="14"
+                                                                     VerticalAlignment="Center" Margin="0,0,8,0" RenderTransformOrigin="0.5,0.5">
+                                                                <Viewbox.RenderTransform>
+                                                                    <RotateTransform x:Name="AecChevronRot" Angle="0"/>
+                                                                </Viewbox.RenderTransform>
+                                                                <Canvas Width="24" Height="24">
+                                                                    <Path Data="M 9 18 L 15 12 L 9 6"
+                                                                          Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                                </Canvas>
+                                                            </Viewbox>
+                                                        </Grid>
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsChecked" Value="True">
+                                                            <Trigger.EnterActions>
+                                                                <BeginStoryboard>
+                                                                    <Storyboard>
+                                                                        <DoubleAnimation Storyboard.TargetName="AecChevronRot"
+                                                                                         Storyboard.TargetProperty="Angle"
+                                                                                         To="90" Duration="0:0:0.22">
+                                                                            <DoubleAnimation.EasingFunction>
+                                                                                <PowerEase EasingMode="EaseOut" Power="3.5"/>
+                                                                            </DoubleAnimation.EasingFunction>
+                                                                        </DoubleAnimation>
+                                                                    </Storyboard>
+                                                                </BeginStoryboard>
+                                                            </Trigger.EnterActions>
+                                                            <Trigger.ExitActions>
+                                                                <BeginStoryboard>
+                                                                    <Storyboard>
+                                                                        <DoubleAnimation Storyboard.TargetName="AecChevronRot"
+                                                                                         Storyboard.TargetProperty="Angle"
+                                                                                         To="0" Duration="0:0:0.14">
+                                                                            <DoubleAnimation.EasingFunction>
+                                                                                <QuadraticEase EasingMode="EaseIn"/>
+                                                                            </DoubleAnimation.EasingFunction>
+                                                                        </DoubleAnimation>
+                                                                    </Storyboard>
+                                                                </BeginStoryboard>
+                                                            </Trigger.ExitActions>
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </ToggleButton.Template>
+                                        </ToggleButton>
+                                        <CheckBox Grid.Column="1" IsChecked="{Binding EchoCancellationEnabled, Mode=TwoWay}"
+                                                  VerticalAlignment="Center" ToolTip="{DynamicResource StrEchoCancellationTooltip}"/>
+                                    </Grid>
+
+                                    <StackPanel x:Name="AecDetailsPanel" Margin="0,12,0,0"
+                                                Visibility="{Binding IsChecked, ElementName=AecDetailsToggle, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+                                        <Grid Margin="0,0,0,12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{DynamicResource StrAecReferenceDevice}" Foreground="{DynamicResource TextSecBrush}" FontSize="12.5" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                            <ComboBox Grid.Column="1" Height="36"
+                                                      ItemsSource="{Binding AecReferenceDevices}"
+                                                      SelectedItem="{Binding SelectedAecReferenceDevice, Mode=TwoWay}"
+                                                      DisplayMemberPath="Name"
+                                                      Foreground="{DynamicResource TextPrimaryBrush}"
+                                                      Background="{DynamicResource BgCardBrush}">
+                                                <ComboBox.ItemContainerStyle>
+                                                    <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                                        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                                        <Setter Property="Background" Value="{DynamicResource BgCardBrush}"/>
+                                                    </Style>
+                                                </ComboBox.ItemContainerStyle>
+                                            </ComboBox>
+                                        </Grid>
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{DynamicResource StrAecStatus}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding EchoCancellationStatus}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" VerticalAlignment="Center"/>
+                                        </Grid>
+                                        <CheckBox Margin="0,4,0,0" Content="{DynamicResource StrAecAllowAggregate}"
+                                                  IsChecked="{Binding AllowAggregateAecReference, Mode=TwoWay}"
+                                                  ToolTip="{DynamicResource StrAecAllowAggregateTooltip}"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-                    </StackPanel>
-                </Border>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
 
-                <!-- ── 波形预览（常显，无折叠）── -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <!-- 标题行：标题 + dB 文本 + 频谱开关（最右） -->
-                        <Grid Margin="0,0,0,10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="70"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrWaveformPreview}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <!-- dB 文本（开关左侧，固定宽度右对齐） -->
-                            <TextBlock Grid.Column="1" Text="{Binding OutputPeakText}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       FontSize="12" FontFamily="Consolas" Margin="0,0,12,0"/>
-                            <!-- 频谱开关（最右，与其它卡片统一） -->
-                            <CheckBox Grid.Column="2" IsChecked="{Binding ShowSpectrum, Mode=TwoWay}"
-                                      VerticalAlignment="Center"
-                                      Foreground="{DynamicResource TextSecBrush}"
-                                      ToolTip="{DynamicResource StrSpectrumMode}"/>
-                        </Grid>
+            <!-- ══ VIEW 2: 系统设置（严格左对齐 24px + 滑动过阻尼 Tab + 零 1px 线）══ -->
+            <ScrollViewer x:Name="SettingsView" Grid.Row="0"
+                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          PanningMode="VerticalOnly" Visibility="Collapsed">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="SettingsTransform" X="0"/>
+                </ScrollViewer.RenderTransform>
 
-                        <!-- 可视化区域：常显 -->
-                        <Grid Height="72">
-                            <ui:WaveformControl
-                                WaveformData="{Binding WaveformData}"
-                                Background="{DynamicResource BgCardBrush}"
-                                LineBrush="{DynamicResource AccentBrush}"
-                                Visibility="{Binding ShowSpectrum, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}"/>
-                            <ui:SpectrumControl
-                                SpectrumData="{Binding SpectrumData}"
-                                Background="{DynamicResource BgCardBrush}"
-                                LineBrush="{DynamicResource AccentBrush}"
-                                Visibility="{Binding ShowSpectrum, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
-                        </Grid>
-                    </StackPanel>
-                </Border>
-
-                <Grid>
+                <Grid Margin="24">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*" MaxWidth="780"/>
                         <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
-                    <Button Grid.Column="1"
-                            Content="{DynamicResource StrStartMixing}"
-                            Style="{DynamicResource PrimaryButton}"
-                            Command="{Binding StartPipelineCommand}"
-                            Width="160" Height="44"
-                            Visibility="{Binding IsRunning, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}"/>
-
-                    <Button Grid.Column="1"
-                            Content="{DynamicResource StrStop}"
-                            Style="{DynamicResource DangerButton}"
-                            Command="{Binding StopPipelineCommand}"
-                            Width="160" Height="44"
-                            Visibility="{Binding IsRunning, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
-                </Grid>
-            </StackPanel>
-        </ScrollViewer>
-
-        <!-- ══════════════ SETTINGS VIEW (主页面内嵌) ══════════════ -->
-        <ScrollViewer x:Name="SettingsView" Grid.Row="1" VerticalScrollBarVisibility="Visible" Padding="0,0,2,0"
-                      PanningMode="VerticalOnly"
-                      Visibility="Collapsed"
-                      RenderTransformOrigin="0.5,0.5">
-            <ScrollViewer.RenderTransform>
-                <TranslateTransform x:Name="SettingsTransform" X="0"/>
-            </ScrollViewer.RenderTransform>
-            <StackPanel Margin="24,20,24,20">
-
-                <!-- 标题栏 + 返回 -->
-                <Grid Margin="0,0,0,18">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" CornerRadius="8" Cursor="Hand"
-                            Background="{DynamicResource BgCardBrush}"
-                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                            Padding="10,5" VerticalAlignment="Center" Margin="0,0,12,0"
-                            MouseLeftButtonUp="ToggleSettings_Click">
-                        <TextBlock Text="←" FontSize="15" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                    </Border>
-                    <TextBlock Grid.Column="1" Text="{DynamicResource StrSettingsTitle}"
-                               Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                </Grid>
-
-                <!-- 全局热键 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,16">
-                    <StackPanel>
-                        <Grid Margin="0,0,0,12">
-                            <TextBlock Text="{DynamicResource StrHotkeys}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <Button Content="{DynamicResource StrHotkeyReset}"
-                                    HorizontalAlignment="Right" VerticalAlignment="Center"
-                                    Style="{StaticResource GhostButton}"
-                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                    Padding="10,3" FontSize="11"
-                                    Click="ResetHotkeys_Click"/>
-                        </Grid>
-                        <Grid Margin="0,0,0,10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="220"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrHotkeyMuteMic}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       VerticalAlignment="Center" FontSize="12"/>
-                            <ui:HotkeyCaptureControl Grid.Column="1" Height="32"
-                                       Background="{DynamicResource BgCardBrush}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                                       Binding="{Binding MuteHotkey, Mode=TwoWay}"
-                                       HasConflict="{Binding MuteHotkeyConflict}"/>
-                        </Grid>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="220"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="{DynamicResource StrHotkeyTogglePipeline}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       VerticalAlignment="Center" FontSize="12"/>
-                            <ui:HotkeyCaptureControl Grid.Column="1" Height="32"
-                                       Background="{DynamicResource BgCardBrush}"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                                       Binding="{Binding PipelineHotkey, Mode=TwoWay}"
-                                       HasConflict="{Binding PipelineHotkeyConflict}"/>
-                        </Grid>
-                    </StackPanel>
-                </Border>
-
-                <!-- 托盘 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,16" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrTrayBehavior}"
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="{DynamicResource StrSettingsTitle}"
                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <CheckBox IsChecked="{Binding MinimizeToTray, Mode=TwoWay}"
-                                  Foreground="{DynamicResource TextPrimaryBrush}">
-                            <TextBlock Text="{DynamicResource StrMinimizeToTray}"/>
-                        </CheckBox>
-                    </StackPanel>
-                </Border>
+                                   FontSize="18" FontWeight="SemiBold" Margin="0,0,0,16"/>
 
-                <!-- 降噪已迁到主页（v1.2.11）：用户使用流程在主页，临时调整不再要跑设置页。 -->
-                <!-- 监听已迁到主页（v1.2.13）：跟降噪一样，使用流程在主页。 -->
+                        <!-- Overdamped Sliding Settings Tabs（外 10 = 内 6 + 边距 4） -->
+                        <Border Background="{DynamicResource BgPanelBrush}"
+                                CornerRadius="10" Padding="4" HorizontalAlignment="Left" Margin="0,0,0,24">
+                            <Grid x:Name="SettingsTabTrack">
+                                <Border x:Name="SettingsTabPill" HorizontalAlignment="Left"
+                                        Background="{DynamicResource BgSecondaryBrush}"
+                                        CornerRadius="6" Height="32" Width="0"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="TabBtnGeneral" Content="{DynamicResource StrNavGeneral}"
+                                            Style="{DynamicResource SegmentItemButton}" Height="32" Padding="16,0" FontSize="12.5"
+                                            Tag="General" Click="SettingsTab_Click"/>
+                                    <Button x:Name="TabBtnTroubleshoot" Content="{DynamicResource StrTroubleshootTitle}"
+                                            Style="{DynamicResource SegmentItemButton}" Height="32" Padding="16,0" FontSize="12.5"
+                                            Tag="Troubleshoot" Click="SettingsTab_Click"/>
+                                    <Button x:Name="TabBtnUpdates" Content="{DynamicResource StrNavUpdates}"
+                                            Style="{DynamicResource SegmentItemButton}" Height="32" Padding="16,0" FontSize="12.5"
+                                            Tag="Updates" Click="SettingsTab_Click"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
 
-                <!-- 自动启动 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrAutoStart}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <CheckBox IsChecked="{Binding AutoStartBoot, Mode=TwoWay}"
-                                  Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12">
-                            <TextBlock Text="{DynamicResource StrAutoStartBoot}"/>
-                        </CheckBox>
-                        <CheckBox IsChecked="{Binding AutoStartPipelineSetting, Mode=TwoWay}"
-                                  Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12">
-                            <TextBlock Text="{DynamicResource StrAutoStartPipeline}"/>
-                        </CheckBox>
-                        <CheckBox IsChecked="{Binding StartMinimized, Mode=TwoWay}"
-                                  Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12">
-                            <TextBlock Text="{DynamicResource StrStartMinimized}"/>
-                        </CheckBox>
-                        <CheckBox IsChecked="{Binding AutoCheckUpdate, Mode=TwoWay}"
-                                  Foreground="{DynamicResource TextPrimaryBrush}">
-                            <TextBlock Text="{DynamicResource StrAutoCheckUpdate}"/>
-                        </CheckBox>
-                    </StackPanel>
-                </Border>
+                        <!-- TAB A: 常规与热键 -->
+                        <StackPanel x:Name="SettingsTabGeneral">
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="{DynamicResource StrHotkeys}" FontSize="12" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecBrush}" VerticalAlignment="Center"/>
+                                <Button Content="{DynamicResource StrHotkeyReset}" HorizontalAlignment="Right"
+                                        Style="{DynamicResource SubtleButton}" Height="28" Padding="8,0" FontSize="12"
+                                        Click="ResetHotkeys_Click"/>
+                            </Grid>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,24" Padding="8">
+                                <StackPanel>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="200"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{DynamicResource StrHotkeyMuteMic}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" FontSize="13" Margin="0,0,16,0"/>
+                                            <ui:HotkeyCaptureControl Grid.Column="1" Height="32"
+                                                       Binding="{Binding MuteHotkey, Mode=TwoWay}"
+                                                       HasConflict="{Binding MuteHotkeyConflict}"/>
+                                        </Grid>
+                                    </Border>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="200"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{DynamicResource StrHotkeyTogglePipeline}"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" FontSize="13" Margin="0,0,16,0"/>
+                                            <ui:HotkeyCaptureControl Grid.Column="1" Height="32"
+                                                       Binding="{Binding PipelineHotkey, Mode=TwoWay}"
+                                                       HasConflict="{Binding PipelineHotkeyConflict}"/>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
 
-                <!-- 故障排除 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrTroubleshootTitle}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <TextBlock Text="{DynamicResource StrTroubleshootDesc}"
-                                   Foreground="{DynamicResource TextSecBrush}"
-                                   FontSize="11" Margin="0,0,0,8" TextWrapping="Wrap"/>
-                        <StackPanel Orientation="Horizontal">
-                            <Button Style="{StaticResource GhostButton}"
-                                    Padding="14,6" FontSize="12"
-                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                    Content="{DynamicResource StrRestartAudioServiceBtn}"
-                                    Command="{Binding RestartAudioServiceCommand}"
-                                    HorizontalAlignment="Left"/>
-                            <Button Style="{StaticResource GhostButton}"
-                                    Padding="14,6" FontSize="12" Margin="10,0,0,0"
-                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                    Content="{DynamicResource StrRepairVbCableBtn}"
-                                    Click="RepairVbCable_Click"
-                                    HorizontalAlignment="Left"/>
+                            <TextBlock Text="{DynamicResource StrAutoStart}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,24" Padding="8">
+                                <StackPanel>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <TextBlock Text="{DynamicResource StrMinimizeToTray}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                            <CheckBox HorizontalAlignment="Right" IsChecked="{Binding MinimizeToTray, Mode=TwoWay}"/>
+                                        </Grid>
+                                    </Border>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <TextBlock Text="{DynamicResource StrAutoStartBoot}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                            <CheckBox HorizontalAlignment="Right" IsChecked="{Binding AutoStartBoot, Mode=TwoWay}"/>
+                                        </Grid>
+                                    </Border>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <TextBlock Text="{DynamicResource StrAutoStartPipeline}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                            <CheckBox HorizontalAlignment="Right" IsChecked="{Binding AutoStartPipelineSetting, Mode=TwoWay}"/>
+                                        </Grid>
+                                    </Border>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <TextBlock Text="{DynamicResource StrStartMinimized}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                            <CheckBox HorizontalAlignment="Right" IsChecked="{Binding StartMinimized, Mode=TwoWay}"/>
+                                        </Grid>
+                                    </Border>
+                                    <Border Style="{DynamicResource SettingsRowBorder}">
+                                        <Grid>
+                                            <TextBlock Text="{DynamicResource StrAutoCheckUpdate}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                            <CheckBox HorizontalAlignment="Right" IsChecked="{Binding AutoCheckUpdate, Mode=TwoWay}"/>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="{DynamicResource StrLanguageTheme}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Padding="8">
+                                <Border Style="{DynamicResource SettingsRowBorder}">
+                                    <Grid>
+                                        <TextBlock Text="{DynamicResource StrLanguageTheme}" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                        <ComboBox x:Name="LangSelector" Width="176" Height="36" HorizontalAlignment="Right"
+                                                  SelectionChanged="Language_SelectionChanged">
+                                            <ComboBoxItem Content="简体中文" Tag="zh-CN"/>
+                                            <ComboBoxItem Content="繁體中文" Tag="zh-TW"/>
+                                            <ComboBoxItem Content="English" Tag="en-US"/>
+                                            <ComboBoxItem Content="日本語" Tag="ja-JP"/>
+                                            <ComboBoxItem Content="한국어" Tag="ko-KR"/>
+                                        </ComboBox>
+                                    </Grid>
+                                </Border>
+                            </Border>
                         </StackPanel>
-                    </StackPanel>
-                </Border>
 
-                <!-- 语言 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrLanguageTheme}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <ComboBox x:Name="LangSelector" Width="160" Height="32"
-                                  HorizontalAlignment="Left"
-                                  Foreground="{DynamicResource TextPrimaryBrush}"
-                                  Background="{DynamicResource BgCardBrush}"
-                                  SelectionChanged="Language_SelectionChanged">
-                            <ComboBoxItem Content="简体中文" Tag="zh-CN"
-                                Foreground="{DynamicResource TextPrimaryBrush}" Background="{DynamicResource BgCardBrush}"/>
-                            <ComboBoxItem Content="繁體中文" Tag="zh-TW"
-                                Foreground="{DynamicResource TextPrimaryBrush}" Background="{DynamicResource BgCardBrush}"/>
-                            <ComboBoxItem Content="English" Tag="en-US"
-                                Foreground="{DynamicResource TextPrimaryBrush}" Background="{DynamicResource BgCardBrush}"/>
-                            <ComboBoxItem Content="日本語" Tag="ja-JP"
-                                Foreground="{DynamicResource TextPrimaryBrush}" Background="{DynamicResource BgCardBrush}"/>
-                            <ComboBoxItem Content="한국어" Tag="ko-KR"
-                                Foreground="{DynamicResource TextPrimaryBrush}" Background="{DynamicResource BgCardBrush}"/>
-                        </ComboBox>
-                    </StackPanel>
-                </Border>
+                        <!-- TAB B: 故障排除与驱动 -->
+                        <StackPanel x:Name="SettingsTabTroubleshoot" Visibility="Collapsed">
+                            <TextBlock Text="{DynamicResource StrTroubleshootTitle}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,24" Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="{DynamicResource StrTroubleshootDesc}" Foreground="{DynamicResource TextSecBrush}"
+                                               FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,16"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{DynamicResource GhostButton}"
+                                                Content="{DynamicResource StrRestartAudioServiceBtn}"
+                                                Command="{Binding RestartAudioServiceCommand}"/>
+                                        <Button Style="{DynamicResource GhostButton}" Margin="8,0,0,0"
+                                                Content="{DynamicResource StrRepairVbCableBtn}"
+                                                Click="RepairVbCable_Click"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
 
-                <!-- 检查更新 / 关于 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrUpdateSection}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       Text="{Binding AppVersion, StringFormat=v{0}}"/>
-                            <TextBlock Grid.Column="1" VerticalAlignment="Center" Margin="12,0"
-                                       FontSize="12" TextTrimming="CharacterEllipsis"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       Text="{Binding UpdateStatus}"/>
-                            <Button Grid.Column="2" Style="{StaticResource GhostButton}"
-                                    Padding="14,6" FontSize="12"
-                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                    Content="{DynamicResource StrUpdateCheck}"
-                                    Command="{Binding CheckUpdateCommand}"
-                                    IsEnabled="{Binding IsCheckingUpdate, Converter={x:Static ui:BoolNegateConverter.Instance}}"/>
-                        </Grid>
-                        <!-- 下载进度条：仅下载时显示 -->
-                        <Grid Margin="0,12,0,0"
-                              Visibility="{Binding IsDownloading, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <ProgressBar Grid.Column="0" Height="6" Minimum="0" Maximum="1"
-                                         VerticalAlignment="Center"
-                                         Value="{Binding DownloadProgress}"
-                                         Background="{DynamicResource BgCardBrush}"
-                                         Foreground="{DynamicResource AccentBrush}"
-                                         BorderThickness="0"/>
-                            <TextBlock Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"
-                                       FontSize="12" FontFamily="Consolas"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       Text="{Binding DownloadPercentText}"/>
-                        </Grid>
-                    </StackPanel>
-                </Border>
+                            <TextBlock Text="{DynamicResource StrDriverSection}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Padding="16">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Viewbox Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center">
+                                            <Canvas Width="24" Height="24">
+                                                <Path StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round">
+                                                    <Path.Style>
+                                                        <Style TargetType="Path">
+                                                            <Setter Property="Data" Value="{DynamicResource IconAlertCircle}"/>
+                                                            <Setter Property="Stroke" Value="{DynamicResource AccentDangerBrush}"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
+                                                                    <Setter Property="Data" Value="{DynamicResource IconCheckCircle}"/>
+                                                                    <Setter Property="Stroke" Value="{DynamicResource AccentBrush}"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Path.Style>
+                                                </Path>
+                                            </Canvas>
+                                        </Viewbox>
+                                        <TextBlock FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Text" Value="{DynamicResource StrCableMissing}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
+                                                            <Setter Property="Text" Value="{DynamicResource StrCableReady}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <Button HorizontalAlignment="Right" Style="{DynamicResource GhostButton}"
+                                            Content="{DynamicResource StrDriverRepair}" Click="RepairVbCable_Click"/>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
 
-                <!-- 下载代理 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrProxySection}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <!-- 模式选择 RadioButton -->
-                        <WrapPanel Margin="0,0,0,14" Orientation="Horizontal">
-                            <RadioButton Content="{DynamicResource StrProxyNone}"
-                                         IsChecked="{Binding ProxyMode, Converter={x:Static ui:StringEqualConverter.Instance}, ConverterParameter=none, Mode=OneWay}"
-                                         Foreground="{DynamicResource TextPrimaryBrush}"
-                                         FontSize="12" Margin="0,0,16,4" VerticalContentAlignment="Center"
-                                         Click="ProxyMode_Click" Tag="none"/>
-                            <RadioButton Content="HTTP"
-                                         IsChecked="{Binding ProxyMode, Converter={x:Static ui:StringEqualConverter.Instance}, ConverterParameter=http, Mode=OneWay}"
-                                         Foreground="{DynamicResource TextPrimaryBrush}"
-                                         FontSize="12" Margin="0,0,16,4" VerticalContentAlignment="Center"
-                                         Click="ProxyMode_Click" Tag="http"/>
-                            <RadioButton Content="SOCKS5"
-                                         IsChecked="{Binding ProxyMode, Converter={x:Static ui:StringEqualConverter.Instance}, ConverterParameter=socks5, Mode=OneWay}"
-                                         Foreground="{DynamicResource TextPrimaryBrush}"
-                                         FontSize="12" Margin="0,0,16,4" VerticalContentAlignment="Center"
-                                         Click="ProxyMode_Click" Tag="socks5"/>
-                            <RadioButton Content="URL Prefix"
-                                         IsChecked="{Binding ProxyMode, Converter={x:Static ui:StringEqualConverter.Instance}, ConverterParameter=urlprefix, Mode=OneWay}"
-                                         Foreground="{DynamicResource TextPrimaryBrush}"
-                                         FontSize="12" Margin="0,0,0,4" VerticalContentAlignment="Center"
-                                         Click="ProxyMode_Click" Tag="urlprefix"/>
-                        </WrapPanel>
-
-                        <!-- 代理地址输入框 + 保存按钮（None 模式隐藏） -->
-                        <StackPanel Visibility="{Binding HasProxy, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
-                            <Grid Margin="0,0,0,6">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <!-- 圆角输入框 + 协议前缀 -->
-                                <Border Grid.Column="0" Background="{DynamicResource BgDeepBrush}"
-                                        BorderBrush="{DynamicResource BorderBrush}"
-                                        BorderThickness="1" CornerRadius="6">
+                        <!-- TAB C: 更新与代理 -->
+                        <StackPanel x:Name="SettingsTabUpdates" Visibility="Collapsed">
+                            <TextBlock Text="{DynamicResource StrUpdateSection}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Margin="0,0,0,24" Padding="16">
+                                <StackPanel>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
                                             <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <!-- 协议前缀（HTTP/SOCKS5 模式显示，URL Prefix 模式隐藏） -->
-                                        <TextBlock Grid.Column="0"
-                                                   Foreground="{DynamicResource TextSecBrush}"
-                                                   FontSize="12" FontFamily="Consolas"
-                                                   VerticalAlignment="Center" Padding="10,0,8,0"
-                                                   Visibility="{Binding IsProxyHttp, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"
-                                                   Text="http://"/>
-                                        <TextBlock Grid.Column="0"
-                                                   Foreground="{DynamicResource TextSecBrush}"
-                                                   FontSize="12" FontFamily="Consolas"
-                                                   VerticalAlignment="Center" Padding="10,0,8,0"
-                                                   Visibility="{Binding IsProxySocks5, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"
-                                                   Text="socks5://"/>
-                                        <TextBox Grid.Column="1"
-                                                 Text="{Binding ProxyAddress, UpdateSourceTrigger=PropertyChanged}"
-                                                 Background="Transparent" BorderThickness="0"
-                                                 Foreground="{DynamicResource TextPrimaryBrush}"
-                                                 FontSize="12" FontFamily="Consolas"
-                                                 Height="34" Padding="4,4,10,4"
-                                                 VerticalContentAlignment="Center"
-                                                 CaretBrush="{DynamicResource AccentBrush}"/>
+                                        <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="13" FontWeight="Medium"
+                                                   Style="{DynamicResource TabularNumberText}"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   Text="{Binding AppVersion, StringFormat=v{0}}"/>
+                                        <TextBlock Grid.Column="1" VerticalAlignment="Center" Margin="12,0" FontSize="12.5"
+                                                   TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextSecBrush}"
+                                                   Text="{Binding UpdateStatus}"/>
+                                        <Button Grid.Column="2" Style="{DynamicResource GhostButton}"
+                                                Content="{DynamicResource StrUpdateCheck}"
+                                                Command="{Binding CheckUpdateCommand}"
+                                                IsEnabled="{Binding IsCheckingUpdate, Converter={x:Static ui:BoolNegateConverter.Instance}}"/>
                                     </Grid>
-                                </Border>
-                                <!-- 保存按钮 -->
-                                <Button Grid.Column="1" Content="{DynamicResource StrProxySave}"
-                                        Style="{StaticResource GhostButton}"
-                                        FontSize="12" Margin="8,0,0,0" Padding="16,6"
-                                        Command="{Binding SaveProxyCommand}"/>
-                            </Grid>
-                            <!-- 提示文字（随模式变） -->
-                            <TextBlock Text="{DynamicResource StrProxyHintHttp}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       FontSize="11" TextWrapping="Wrap"
-                                       Visibility="{Binding IsProxyHttp, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
-                            <TextBlock Text="{DynamicResource StrProxyHintSocks5}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       FontSize="11" TextWrapping="Wrap"
-                                       Visibility="{Binding IsProxySocks5, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
-                            <TextBlock Text="{DynamicResource StrProxyHintUrl}"
-                                       Foreground="{DynamicResource TextSecBrush}"
-                                       FontSize="11" TextWrapping="Wrap"
-                                       Visibility="{Binding IsProxyUrlPrefix, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
+
+                                    <Grid Margin="0,12,0,0"
+                                          Visibility="{Binding IsDownloading, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ProgressBar Grid.Column="0" Height="8" Minimum="0" Maximum="1" VerticalAlignment="Center"
+                                                     Value="{Binding DownloadProgress}"/>
+                                        <TextBlock Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center"
+                                                   Style="{DynamicResource TabularNumberText}"
+                                                   FontSize="12" Foreground="{DynamicResource TextSecBrush}"
+                                                   Text="{Binding DownloadPercentText}"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="{DynamicResource StrProxySection}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecBrush}" Margin="0,0,0,8"/>
+                            <Border Background="{DynamicResource BgPanelBrush}"
+                                    CornerRadius="16" Padding="16">
+                                <StackPanel>
+                                    <!-- 圆角矩形分段代理选择（替代 Windows 原生圆形 RadioButton，外 10 = 内 6 + 边距 4） -->
+                                    <Border Background="{DynamicResource BgCardBrush}"
+                                            CornerRadius="10" Padding="4" HorizontalAlignment="Left" Margin="0,0,0,12">
+                                        <Grid x:Name="ProxySegmentTrack">
+                                            <Border x:Name="ProxySegmentPill" HorizontalAlignment="Left"
+                                                    Background="{DynamicResource BgSegmentActiveBrush}"
+                                                    CornerRadius="6" Height="28" Width="0"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button x:Name="BtnProxyNone" Content="{DynamicResource StrProxyNone}"
+                                                        Style="{DynamicResource SegmentItemButton}" Height="28" Padding="12,0" FontSize="12"
+                                                        Click="ProxyMode_Click" Tag="none"/>
+                                                <Button x:Name="BtnProxyHttp" Content="HTTP"
+                                                        Style="{DynamicResource SegmentItemButton}" Height="28" Padding="12,0" FontSize="12"
+                                                        Click="ProxyMode_Click" Tag="http"/>
+                                                <Button x:Name="BtnProxySocks5" Content="SOCKS5"
+                                                        Style="{DynamicResource SegmentItemButton}" Height="28" Padding="12,0" FontSize="12"
+                                                        Click="ProxyMode_Click" Tag="socks5"/>
+                                                <Button x:Name="BtnProxyUrlPrefix" Content="URL Prefix"
+                                                        Style="{DynamicResource SegmentItemButton}" Height="28" Padding="12,0" FontSize="12"
+                                                        Click="ProxyMode_Click" Tag="urlprefix"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border x:Name="ProxyAddressHost" ClipToBounds="True" Visibility="Collapsed">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="{DynamicResource BgCardBrush}" CornerRadius="6">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0" Foreground="{DynamicResource TextSecBrush}"
+                                                                   FontSize="12" FontFamily="{DynamicResource MonoFontFamily}"
+                                                                   VerticalAlignment="Center" Padding="12,0,4,0"
+                                                                   Visibility="{Binding IsProxyHttp, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"
+                                                                   Text="http://"/>
+                                                        <TextBlock Grid.Column="0" Foreground="{DynamicResource TextSecBrush}"
+                                                                   FontSize="12" FontFamily="{DynamicResource MonoFontFamily}"
+                                                                   VerticalAlignment="Center" Padding="12,0,4,0"
+                                                                   Visibility="{Binding IsProxySocks5, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"
+                                                                   Text="socks5://"/>
+                                                        <TextBox Grid.Column="1" Text="{Binding ProxyAddress, UpdateSourceTrigger=PropertyChanged}"
+                                                                 Background="Transparent" BorderThickness="0"
+                                                                 Foreground="{DynamicResource TextPrimaryBrush}"
+                                                                 FontSize="12" FontFamily="{DynamicResource MonoFontFamily}"
+                                                                 Height="36" Padding="8,4,12,4" VerticalContentAlignment="Center"
+                                                                 CaretBrush="{DynamicResource PrimaryBrush}"/>
+                                                    </Grid>
+                                                </Border>
+                                                <Button Grid.Column="1" Content="{DynamicResource StrProxySave}"
+                                                        Style="{DynamicResource GhostButton}" Height="36" Margin="8,0,0,0"
+                                                        Command="{Binding SaveProxyCommand}"/>
+                                            </Grid>
+                                            <TextBlock Text="{DynamicResource StrProxyHintHttp}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" TextWrapping="Wrap"
+                                                       Visibility="{Binding IsProxyHttp, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
+                                            <TextBlock Text="{DynamicResource StrProxyHintSocks5}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" TextWrapping="Wrap"
+                                                       Visibility="{Binding IsProxySocks5, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
+                                            <TextBlock Text="{DynamicResource StrProxyHintUrl}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" TextWrapping="Wrap"
+                                                       Visibility="{Binding IsProxyUrlPrefix, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <TextBlock Text="{DynamicResource StrProxyHintNone}" Foreground="{DynamicResource TextSecBrush}" FontSize="12" TextWrapping="Wrap"
+                                               Visibility="{Binding HasProxy, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}"/>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-
-                        <!-- None 模式提示 -->
-                        <TextBlock Text="{DynamicResource StrProxyHintNone}"
-                                   Foreground="{DynamicResource TextSecBrush}"
-                                   FontSize="11" TextWrapping="Wrap"
-                                   Visibility="{Binding HasProxy, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}"/>
                     </StackPanel>
-                </Border>
+                </Grid>
+            </ScrollViewer>
 
-                <!-- 驱动检测与修复 -->
-                <Border Background="{DynamicResource BgPanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                        CornerRadius="8" Margin="0,0,0,24" Padding="20,16">
-                    <StackPanel>
-                        <TextBlock Text="{DynamicResource StrDriverSection}"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   FontSize="13" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Ellipse Width="8" Height="8" Margin="0,0,6,0">
-                                    <Ellipse.Fill>
-                                        <SolidColorBrush Color="{Binding IsCableAvailable, Converter={x:Static ui:BoolToColorConverter.Instance}}"/>
-                                    </Ellipse.Fill>
-                                </Ellipse>
-                                <TextBlock FontSize="12" Foreground="{DynamicResource TextSecBrush}" VerticalAlignment="Center">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Text" Value="VB-Cable ✗"/>
+            <!-- ══ VIEW 3: 内嵌实时日志（24px 外缘 + 16px 无边框卡片）══ -->
+            <Grid x:Name="LogsView" Grid.Row="0" Margin="24" Visibility="Collapsed">
+                <Grid.RenderTransform>
+                    <TranslateTransform x:Name="LogsTransform" X="0"/>
+                </Grid.RenderTransform>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource StrNavLogs}"
+                                   FontSize="18" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TbInlineLogStatus" Text="0"
+                                   Style="{DynamicResource TabularNumberText}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextSecBrush}"
+                                   VerticalAlignment="Center" Margin="12,0,0,0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <CheckBox x:Name="CbInlineAutoScroll" Content="{DynamicResource StrLogAutoScroll}"
+                                  IsChecked="True" VerticalAlignment="Center" Margin="0,0,16,0"
+                                  Foreground="{DynamicResource TextSecBrush}"/>
+                        <Button Content="{DynamicResource StrLogClear}" Style="{DynamicResource GhostButton}"
+                                Height="32" Padding="12,0" FontSize="12" Margin="0,0,8,0"
+                                Click="InlineLogClear_Click"/>
+                        <Button Content="{DynamicResource StrLogCopyAll}" Style="{DynamicResource GhostButton}"
+                                Height="32" Padding="12,0" FontSize="12"
+                                Click="InlineLogCopy_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <Border Grid.Row="1" Background="{DynamicResource BgPanelBrush}"
+                        CornerRadius="16" Padding="4">
+                    <TextBox x:Name="InlineLogBox"
+                             Background="Transparent" BorderThickness="0"
+                             IsReadOnly="True" IsReadOnlyCaretVisible="False"
+                             FontFamily="{DynamicResource MonoFontFamily}" FontSize="12"
+                             Foreground="{DynamicResource TextPrimaryBrush}"
+                             Padding="12" TextWrapping="NoWrap"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             VerticalContentAlignment="Top"/>
+                </Border>
+            </Grid>
+
+            <!-- ══ PERSISTENT BOTTOM TRANSPORT BAR（无顶分割线，24px 左缘严格对齐，按钮等宽防跳动，GitHub 锚定不随文案抖动）══ -->
+            <Border Grid.Row="1"
+                    Background="{DynamicResource BgSidebarBrush}"
+                    Padding="24,12">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Col 0: 线性状态图标 + 本地化状态文本（占剩余宽，超长自动省略，绝不挤动右侧） -->
+                    <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Viewbox Grid.Column="0" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <Canvas Width="24" Height="24">
+                                <Path Data="{DynamicResource IconActivity}"
+                                      StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round">
+                                    <Path.Style>
+                                        <Style TargetType="Path">
+                                            <Setter Property="Stroke" Value="{DynamicResource TextMutedBrush}"/>
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsCableAvailable}" Value="True">
-                                                    <Setter Property="Text" Value="VB-Cable ✓"/>
+                                                <DataTrigger Binding="{Binding IsRunning}" Value="True">
+                                                    <Setter Property="Stroke" Value="{DynamicResource AccentBrush}"/>
                                                 </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                                    </Path.Style>
+                                </Path>
+                            </Canvas>
+                        </Viewbox>
+
+                        <TextBlock Grid.Column="1" Text="{Binding StatusText}" FontSize="12.5" FontWeight="Medium"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Foreground" Value="{DynamicResource TextSecBrush}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsRunning}" Value="True">
+                                            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
+
+                    <!-- Col 1: 锚定在固定宽按钮组左侧的 GitHub 链接（状态文案切换时位置纹丝不动） -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.72">
+                        <TextBlock Foreground="{DynamicResource TextSecBrush}" FontSize="12" VerticalAlignment="Center">
+                            <Hyperlink NavigateUri="https://github.com/Yamada-Ryo4/VoicePipe"
+                                       RequestNavigate="Hyperlink_RequestNavigate"
+                                       Foreground="{DynamicResource TextSecBrush}"
+                                       TextDecorations="None">GitHub</Hyperlink>
+                        </TextBlock>
+                        <Viewbox Width="12" Height="12" VerticalAlignment="Center" Margin="4,0,0,0" IsHitTestVisible="False">
+                            <Canvas Width="24" Height="24">
+                                <Path Data="{DynamicResource IconExternalLink}"
+                                      Stroke="{DynamicResource TextSecBrush}" StrokeThickness="1.75"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                            </Canvas>
+                        </Viewbox>
+                    </StackPanel>
+
+                    <!-- Col 2: 方案 1-A 等宽锁定主次按钮（静音/取消静音与开始/停止均 0px 跳宽） -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Style="{DynamicResource GhostButton}" MinWidth="120" Height="36" Padding="12,0" Margin="0,0,8,0"
+                                Click="MuteMic_Click"
+                                Visibility="{Binding IsMicMuted, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="{DynamicResource IconMic}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="{DynamicResource StrMuteMicBtn}" FontSize="12.5" VerticalAlignment="Center"/>
                             </StackPanel>
-                            <Button Grid.Column="2" Style="{StaticResource GhostButton}"
-                                    Padding="14,6" FontSize="12"
-                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                    Content="{DynamicResource StrDriverRepair}"
-                                    Click="RepairVbCable_Click"/>
+                        </Button>
+
+                        <Button Style="{DynamicResource PrimaryButton}" MinWidth="120" Height="36" Padding="12,0" Margin="0,0,8,0"
+                                Click="MuteMic_Click"
+                                Visibility="{Binding IsMicMuted, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="{DynamicResource IconMicOff}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="{DynamicResource StrMuteMicBtnActive}" FontSize="12.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{DynamicResource PrimaryButton}"
+                                Command="{Binding StartPipelineCommand}"
+                                MinWidth="128" Height="36"
+                                Visibility="{Binding IsRunning, Converter={x:Static ui:BoolToInvVisibilityConverter.Instance}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="{DynamicResource IconPlay}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="{DynamicResource StrStartMixing}" FontSize="13" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{DynamicResource ActiveNeutralButton}"
+                                Command="{Binding StopPipelineCommand}"
+                                MinWidth="128" Height="36"
+                                Visibility="{Binding IsRunning, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="{DynamicResource IconStopSquare}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="{DynamicResource StrStop}" FontSize="13" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ══════════════ 首次使用引导（16px 无边框卡片 + 6px 圆角序号块）══════════════ -->
+        <Border Grid.Column="0" Grid.ColumnSpan="2" Panel.ZIndex="100"
+                Background="#A8000000"
+                Visibility="{Binding ShowFirstRunGuide, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
+            <Grid Width="440" VerticalAlignment="Center" HorizontalAlignment="Center">
+                <Border Background="{DynamicResource BgPanelBrush}" CornerRadius="16" IsHitTestVisible="False">
+                    <Border.Effect>
+                        <DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="8" Opacity="0.32"/>
+                    </Border.Effect>
+                </Border>
+                <Border Background="{DynamicResource BgPanelBrush}"
+                        RenderOptions.ClearTypeHint="Enabled"
+                        CornerRadius="16" Padding="24">
+                    <StackPanel>
+                        <TextBlock Text="{DynamicResource StrGuideTitle}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   FontSize="18" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBlock Text="{DynamicResource StrGuideSubtitle}"
+                                   Foreground="{DynamicResource TextSecBrush}"
+                                   FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,16"/>
+
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="24" Height="24" CornerRadius="6" Background="{DynamicResource BgCardBrush}" VerticalAlignment="Top" Margin="0,0,12,0">
+                                <TextBlock Text="1" Style="{DynamicResource TabularNumberText}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Text="{DynamicResource StrGuideStep1}"/>
                         </Grid>
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="24" Height="24" CornerRadius="6" Background="{DynamicResource BgCardBrush}" VerticalAlignment="Top" Margin="0,0,12,0">
+                                <TextBlock Text="2" Style="{DynamicResource TabularNumberText}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Text="{DynamicResource StrGuideStep2}"/>
+                        </Grid>
+                        <Grid Margin="0,0,0,24">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="24" Height="24" CornerRadius="6" Background="{DynamicResource BgCardBrush}" VerticalAlignment="Top" Margin="0,0,12,0">
+                                <TextBlock Text="3" Style="{DynamicResource TabularNumberText}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Text="{DynamicResource StrGuideStep3}"/>
+                        </Grid>
+
+                        <Button HorizontalAlignment="Right" Style="{DynamicResource PrimaryButton}"
+                                Content="{DynamicResource StrGuideGotIt}" Click="GuideGotIt_Click"/>
                     </StackPanel>
                 </Border>
-
-            </StackPanel>
-        </ScrollViewer>
-
-        <!-- ══════════════ STATUS BAR ══════════════ -->
-        <Border Grid.Row="2"
-                Background="{DynamicResource BgDeepBrush}"
-                BorderBrush="{DynamicResource BorderBrush}"
-                BorderThickness="0,1,0,0"
-                Padding="24,10">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="8" Height="8" Margin="0,0,8,0">
-                        <Ellipse.Fill>
-                            <SolidColorBrush Color="{Binding IsRunning, Converter={x:Static ui:BoolToColorConverter.Instance}}"/>
-                        </Ellipse.Fill>
-                        <Ellipse.Style>
-                            <Style TargetType="Ellipse">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsRunning}" Value="True">
-                                        <DataTrigger.EnterActions>
-                                            <BeginStoryboard x:Name="BlinkStoryboard">
-                                                <Storyboard RepeatBehavior="Forever">
-                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                        From="1.0" To="0.3" Duration="0:0:0.8"
-                                                        AutoReverse="True"/>
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </DataTrigger.EnterActions>
-                                        <DataTrigger.ExitActions>
-                                            <StopStoryboard BeginStoryboardName="BlinkStoryboard"/>
-                                            <BeginStoryboard>
-                                                <Storyboard>
-                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                        To="1.0" Duration="0:0:0.2"/>
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </DataTrigger.ExitActions>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Ellipse.Style>
-                    </Ellipse>
-                    <TextBlock Text="{Binding StatusText}"
-                               Foreground="{DynamicResource TextSecBrush}"
-                               FontSize="11.5" VerticalAlignment="Center"/>
-                </StackPanel>
-
-                <TextBlock Grid.Column="2"
-                           Foreground="{DynamicResource TextSecBrush}"
-                           FontSize="11" Opacity="0.8" VerticalAlignment="Center"
-                           FontFamily="Segoe UI">
-                    <Hyperlink NavigateUri="https://github.com/Yamada-Ryo4/VoicePipe"
-                               RequestNavigate="Hyperlink_RequestNavigate"
-                               Foreground="{DynamicResource AccentBrush}"
-                               TextDecorations="None">项目仓库 (GitHub)</Hyperlink>
-                </TextBlock>
             </Grid>
-        </Border>
-
-        <!-- ══════════════ 首次使用引导（覆盖全窗口，仅首次启动显示）══════════════ -->
-        <Border Grid.Row="0" Grid.RowSpan="3" Panel.ZIndex="100"
-                Background="#CC000000"
-                Visibility="{Binding ShowFirstRunGuide, Converter={x:Static ui:BoolToVisibilityConverter.Instance}}">
-            <Border Background="{DynamicResource BgPanelBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                    CornerRadius="12" Padding="28,24" Width="440"
-                    VerticalAlignment="Center" HorizontalAlignment="Center">
-                <StackPanel>
-                    <TextBlock Text="{DynamicResource StrGuideTitle}"
-                               Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="17" FontWeight="SemiBold" Margin="0,0,0,4"/>
-                    <TextBlock Text="{DynamicResource StrGuideSubtitle}"
-                               Foreground="{DynamicResource TextSecBrush}"
-                               FontSize="12" TextWrapping="Wrap" Margin="0,0,0,18"/>
-
-                    <!-- 步骤 1 -->
-                    <Grid Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="28"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Width="22" Height="22" CornerRadius="11"
-                                Background="{DynamicResource AccentBrush}" VerticalAlignment="Top">
-                            <TextBlock Text="1" Foreground="White" FontSize="12" FontWeight="Bold"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <TextBlock Grid.Column="1" Margin="8,0,0,0" TextWrapping="Wrap"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13"
-                                   Text="{DynamicResource StrGuideStep1}"/>
-                    </Grid>
-                    <!-- 步骤 2 -->
-                    <Grid Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="28"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Width="22" Height="22" CornerRadius="11"
-                                Background="{DynamicResource AccentBrush}" VerticalAlignment="Top">
-                            <TextBlock Text="2" Foreground="White" FontSize="12" FontWeight="Bold"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <TextBlock Grid.Column="1" Margin="8,0,0,0" TextWrapping="Wrap"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13"
-                                   Text="{DynamicResource StrGuideStep2}"/>
-                    </Grid>
-                    <!-- 步骤 3 -->
-                    <Grid Margin="0,0,0,20">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="28"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Width="22" Height="22" CornerRadius="11"
-                                Background="{DynamicResource AccentBrush}" VerticalAlignment="Top">
-                            <TextBlock Text="3" Foreground="White" FontSize="12" FontWeight="Bold"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <TextBlock Grid.Column="1" Margin="8,0,0,0" TextWrapping="Wrap"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13"
-                                   Text="{DynamicResource StrGuideStep3}"/>
-                    </Grid>
-
-                    <Button HorizontalAlignment="Right" Style="{StaticResource PrimaryButton}"
-                            Padding="20,8" FontSize="13"
-                            Content="{DynamicResource StrGuideGotIt}"
-                            Click="GuideGotIt_Click"/>
-                </StackPanel>
-            </Border>
         </Border>
     </Grid>
 </Window>

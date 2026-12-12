@@ -27,6 +27,7 @@ public static class SpectrumAnalyzer
     // UI 线程复用缓冲（仅 UI 线程访问，无需同步）
     private static readonly float[] _re = new float[FftSize];
     private static readonly float[] _im = new float[FftSize];
+    private static readonly float[] _smoothed = new float[Bars];
     private static readonly float[] _window = BuildHann(FftSize);
 
     /// <summary>音频线程逐样本调用：写入环形缓冲。零分配、O(1)。</summary>
@@ -41,10 +42,12 @@ public static class SpectrumAnalyzer
     public static void Clear()
     {
         Array.Clear(_ring, 0, FftSize);
+        Array.Clear(_smoothed, 0, Bars);
     }
 
     /// <summary>
     /// UI 线程调用：计算当前频谱，写入 dest（长度需 >= Bars），每条为 0~1 的归一化幅度。
+    /// 内置 60fps 顺滑起音/衰减滤波，且补偿 Hann 窗能量衰减，完整反映增益放大后的最终输出电平。
     /// </summary>
     public static void GetSpectrum(float[] dest)
     {
@@ -60,13 +63,17 @@ public static class SpectrumAnalyzer
         // 2) 原地 FFT
         Fft(_re, _im);
 
-        // 3) 取前半谱的幅度，按对数频率轴分箱压缩为 Bars 条
+        // 3) 取前半谱（集中在人声与音乐敏感频段 60Hz~16kHz）的幅度，按对数频率轴分箱压缩为 Bars 条
         int half = FftSize / 2;
+        const double minBin = 1.0;          // ~47 Hz @ 48kHz/1024
+        double maxBin = half * 0.72;        // ~17.2 kHz
+        double logRatio = Math.Log(maxBin / minBin);
+
         for (int b = 0; b < Bars; b++)
         {
-            // 对数映射：第 b 条覆盖 [lo, hi) 个 bin
-            int lo = (int)(half * Math.Pow((double)b / Bars, 2.0));
-            int hi = (int)(half * Math.Pow((double)(b + 1) / Bars, 2.0));
+            int lo = (int)Math.Floor(minBin * Math.Exp(logRatio * b / Bars));
+            int hi = (int)Math.Ceiling(minBin * Math.Exp(logRatio * (b + 1) / Bars));
+            if (lo < 1) lo = 1;
             if (hi <= lo) hi = lo + 1;
             if (hi > half) hi = half;
 
@@ -77,11 +84,20 @@ public static class SpectrumAnalyzer
                 if (mag > max) max = mag;
             }
 
-            // 归一化 + 轻度对数压缩，让低电平也可见
-            float norm = max / (FftSize * 0.5f);
-            float db = 20f * MathF.Log10(norm + 1e-6f);   // ~ -120..0
-            float v = (db + 60f) / 60f;                    // -60dB→0, 0dB→1
-            dest[b] = Math.Clamp(v, 0f, 1f);
+            // 补偿 Hann 窗 0.5 相干增益（FftSize * 0.25f），映射 -68 dB .. -6 dB 到 0..1
+            float norm = max / (FftSize * 0.25f);
+            float db = 20f * MathF.Log10(norm + 1e-6f);
+            float target = Math.Clamp((db + 68f) / 62f, 0f, 1f);
+            target = MathF.Pow(target, 0.88f);
+
+            // 60fps 丝滑物理阻尼：快起音（0.48）+ 平滑自然回落（0.82）
+            float prev = _smoothed[b];
+            float next = target > prev
+                ? prev + (target - prev) * 0.48f
+                : prev * 0.82f + target * 0.18f;
+            if (next < 0.002f) next = 0f;
+            _smoothed[b] = next;
+            dest[b] = next;
         }
     }
 

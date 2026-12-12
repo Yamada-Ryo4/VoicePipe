@@ -12,7 +12,7 @@ public class AppSettings
     public string LastAppProcessName { get; set; } = "";
     public int    LastAppPid         { get; set; } = 0;
     public string LastMicDeviceId    { get; set; } = "";
-    public float  AppGain            { get; set; } = 0.70f;
+    public float  AppGain            { get; set; } = 0.30f;
     public float  MicGain            { get; set; } = 1.0f;
     public bool   MinimizeToTray     { get; set; } = true;
     public bool   AutoStartPipeline  { get; set; } = false;
@@ -191,7 +191,7 @@ public class AppSettings
         settings.DenoiseStrength = float.IsFinite(settings.DenoiseStrength)
             ? Math.Clamp(settings.DenoiseStrength, 0f, 1f)
             : 0.75f;
-        settings.AppGain = float.IsFinite(settings.AppGain) && settings.AppGain >= 0f ? settings.AppGain : 0.70f;
+        settings.AppGain = float.IsFinite(settings.AppGain) && settings.AppGain >= 0f ? settings.AppGain : 0.30f;
         settings.MicGain = float.IsFinite(settings.MicGain) && settings.MicGain >= 0f ? settings.MicGain : 1.0f;
         settings.MonitorGain = float.IsFinite(settings.MonitorGain) && settings.MonitorGain >= 0f ? settings.MonitorGain : 1.0f;
 

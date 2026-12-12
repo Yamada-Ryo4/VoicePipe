@@ -123,6 +123,8 @@ public class PipelineManager : IDisposable
         set => _mixer.MicMuted = value;
     }
 
+    public float LastMicOutputPeak => _mixer.LastMicOutputPeak;
+
     public bool NoiseGateEnabled
     {
         get => _mixer.NoiseGateEnabled;
@@ -348,40 +350,21 @@ public class PipelineManager : IDisposable
                 }
             }
 
-            bool keepForMonitor = _mixer.MonitorEnabled && !_maintenanceSuspended;
-            if (keepForMonitor)
-            {
-                if (failingSource is MicCapturer)
-                {
-                    // 故障源本身就是麦克风：绝不把已死亡的 _micCapture 留在监听态。
-                    RevokeMicCallbackOwnership();
-                    var deadMic = _micCapture;
-                    _micCapture = null;
-                    TrackMicDispose(deadMic);
-                    _aecReferences.SetEnabled(false);
-                }
-                int fallbackPid = _micCapture != null ? _aecFallbackPid : 0;
-                foreach (var kv in _loopbackCache)
-                    kv.Value.Paused = fallbackPid == 0 || kv.Key != fallbackPid;
-                var mon = _monitor;
-                if (mon != null) await Task.Run(mon.EnsureStarted).ConfigureAwait(false);
-            }
-            else
-            {
-                var monStop = _monitor;
-                if (monStop != null) await Task.Run(monStop.Stop).ConfigureAwait(false);
-                _aecFallbackPid = 0;
-                _aecReferences.SwitchAppFallbackPid(0);
-                foreach (var capturer in _loopbackCache.Values)
-                    capturer.Paused = true;
-                RevokeMicCallbackOwnership();
-                var oldMic = _micCapture;
-                _micCapture = null;
-                TrackMicDispose(oldMic);
-                _aecReferences.SetEnabled(false);
-                WaveformAnalyzer.Clear();
-                SpectrumAnalyzer.Clear();
-            }
+            var monStop = _monitor;
+            if (monStop != null) await Task.Run(monStop.Stop).ConfigureAwait(false);
+            _aecFallbackPid = 0;
+            _aecReferences.SwitchAppFallbackPid(0);
+            foreach (var capturer in _loopbackCache.Values)
+                capturer.Paused = true;
+            RevokeMicCallbackOwnership();
+            var oldMic = _micCapture;
+            _micCapture = null;
+            TrackMicDispose(oldMic);
+            _aecReferences.SetEnabled(false);
+            _mixer.ClearMonitorBuffer();
+            _mixer.ClearOutputPeak();
+            WaveformAnalyzer.Clear();
+            SpectrumAnalyzer.Clear();
             return true;
         }
         catch (ObjectDisposedException) { return false; }
@@ -424,7 +407,8 @@ public class PipelineManager : IDisposable
             if (_disposing || (_maintenanceSuspended && requestedEnabled) || _mixer.MonitorEnabled != requestedEnabled) return;
             var monitor = _monitor;
             if (monitor == null) return;
-            if (requestedEnabled) await Task.Run(monitor.EnsureStarted).ConfigureAwait(false);
+            // 仅在混音或直通管线处于运行态（VbCableActive）时开启本地监听；停止态绝不后台出声。
+            if (requestedEnabled && _mixer.VbCableActive) await Task.Run(monitor.EnsureStarted).ConfigureAwait(false);
             else await Task.Run(monitor.Stop).ConfigureAwait(false);
         }
         catch (ObjectDisposedException) { }
@@ -827,32 +811,21 @@ public class PipelineManager : IDisposable
             oldWriter.Dispose();
         }
 
-        bool keepForMonitor = _mixer.MonitorEnabled && !_maintenanceSuspended;
-
-        if (keepForMonitor)
-        {
-            int fallbackPid = _micCapture != null ? _aecFallbackPid : 0;
-            foreach (var kv in _loopbackCache)
-                kv.Value.Paused = fallbackPid == 0 || kv.Key != fallbackPid;
-            var mon = _monitor;
-            if (mon != null) await Task.Run(mon.EnsureStarted).ConfigureAwait(false);
-        }
-        else
-        {
-            var monStop = _monitor;
-            if (monStop != null) await Task.Run(monStop.Stop).ConfigureAwait(false);
-            _aecFallbackPid = 0;
-            _aecReferences.SwitchAppFallbackPid(0);
-            foreach (var capturer in _loopbackCache.Values)
-                capturer.Paused = true;
-            RevokeMicCallbackOwnership();
-            var oldMic = _micCapture;
-            _micCapture = null;
-            TrackMicDispose(oldMic);
-            _aecReferences.SetEnabled(false);
-            WaveformAnalyzer.Clear();
-            SpectrumAnalyzer.Clear();
-        }
+        var monStop = _monitor;
+        if (monStop != null) await Task.Run(monStop.Stop).ConfigureAwait(false);
+        _aecFallbackPid = 0;
+        _aecReferences.SwitchAppFallbackPid(0);
+        foreach (var capturer in _loopbackCache.Values)
+            capturer.Paused = true;
+        RevokeMicCallbackOwnership();
+        var oldMic = _micCapture;
+        _micCapture = null;
+        TrackMicDispose(oldMic);
+        _aecReferences.SetEnabled(false);
+        _mixer.ClearMonitorBuffer();
+        _mixer.ClearOutputPeak();
+        WaveformAnalyzer.Clear();
+        SpectrumAnalyzer.Clear();
         }
         catch (ObjectDisposedException) { }
         finally
@@ -1055,36 +1028,7 @@ public class PipelineManager : IDisposable
                 _monitor.TargetDeviceId = _monitorDeviceId;
                 var mon1 = _monitor;
                 if (mon1 != null) await Task.Run(mon1.EnsureStarted).ConfigureAwait(false);
-                return;
             }
-
-            bool micAlive = _micCapture != null && _micCapture.IsAlive
-                            && string.Equals(_micCapture.CurrentDeviceId, micId, StringComparison.Ordinal);
-            if (!micAlive && !string.IsNullOrEmpty(micId))
-            {
-                RevokeMicCallbackOwnership();
-                var oldMic = _micCapture;
-                _micCapture = null;
-                TrackMicDispose(oldMic);
-                var next = new MicCapturer();
-                var boundMic = next;
-                next.SamplesAvailable += OnMicSamplesAvailable;
-                next.CaptureFailed += (_, msg) => OnMicCaptureFailed(boundMic, msg);
-                _micCallbackOwnership.Handover(next, () =>
-                {
-                    _mixer.ResetMicProcessing();
-                    _micCapture = next;
-                    next.Start(micId);
-                });
-            }
-            _aecReferences.SetEnabled(_micCapture != null);
-            if (!string.IsNullOrEmpty(micId))
-                PeakMonitor.SetRunningMic(micId);
-
-            _monitor ??= new MonitorOutput(_mixer);
-            _monitor.TargetDeviceId = _monitorDeviceId;
-            var mon2 = _monitor;
-            if (mon2 != null) await Task.Run(mon2.EnsureStarted).ConfigureAwait(false);
         }
         catch (ObjectDisposedException) { }
         finally

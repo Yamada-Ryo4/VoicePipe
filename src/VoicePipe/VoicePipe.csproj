@@ -14,9 +14,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <!-- 版本号：与界面标题、安装包 AppVersion 保持一致。UpdateService 读程序集版本判断本地版本。 -->
-    <Version>1.2.57</Version>
-    <AssemblyVersion>1.2.57.0</AssemblyVersion>
-    <FileVersion>1.2.57.0</FileVersion>
+    <Version>1.2.58</Version>
+    <AssemblyVersion>1.2.58.0</AssemblyVersion>
+    <FileVersion>1.2.58.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -30,6 +30,10 @@
 
   <ItemGroup>
     <Resource Include="assets\voicepipe.ico" Condition="Exists('assets\voicepipe.ico')" />
+    <Resource Include="assets\logo_mark.png" />
+    <Resource Include="assets\fonts\Inter-Regular.ttf" />
+    <Resource Include="assets\fonts\Inter-Medium.ttf" />
+    <Resource Include="assets\fonts\Inter-SemiBold.ttf" />
   </ItemGroup>
 
   <!-- DeepFilterNet3 + SpeexDSP 原生麦克风处理库（x64），随程序输出与发布到运行目录供 P/Invoke 加载 -->

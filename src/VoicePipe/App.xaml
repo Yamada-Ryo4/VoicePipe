@@ -5,6 +5,7 @@
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Themes/Icons.xaml"/>
                 <ResourceDictionary Source="Themes/Dark.xaml"/>
                 <!-- en-US is merged as the fallback BASE beneath the active language.
                      WPF resolves keys by searching merged dictionaries in reverse order,

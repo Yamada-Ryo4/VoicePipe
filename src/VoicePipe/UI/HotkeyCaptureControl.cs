@@ -178,20 +178,21 @@ public class HotkeyCaptureControl : Button
 
     private void UpdateConflictVisual()
     {
-        // 冲突时用红色（ClipBrush）；正常时恢复成主题标准画刷，而非缓存的旧值，
-        // 这样主题切换 / 首次渲染前置位都能正确显示，不会残留旧主题颜色。(B5)
+        // 无边框微明度体系：冲突时改用柔和故障底面块 + 文本提示，不画 1px 描边；正常时恢复主题画刷。
         if (HasConflict)
         {
             var red = (Application.Current?.TryFindResource("ClipBrush") as Brush)
-                      ?? new SolidColorBrush(Color.FromRgb(0xE0, 0x00, 0x00));
-            BorderBrush = red;
+                      ?? new SolidColorBrush(Color.FromRgb(0xD4, 0x5B, 0x5B));
+            var softBg = (Application.Current?.TryFindResource("DangerSoftBrush") as Brush)
+                         ?? new SolidColorBrush(Color.FromArgb(0x24, 0xD4, 0x5B, 0x5B));
+            Background = softBg;
             Foreground = red;
             ToolTip = TryStr("StrHotkeyConflict", "Conflict — already in use");
         }
         else
         {
-            BorderBrush = Application.Current?.TryFindResource("BorderBrush") as Brush ?? BorderBrush;
-            Foreground = Application.Current?.TryFindResource("TextPrimaryBrush") as Brush ?? Foreground;
+            ClearValue(BackgroundProperty);
+            ClearValue(ForegroundProperty);
             ToolTip = null;
         }
     }

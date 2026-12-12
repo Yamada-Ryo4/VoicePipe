@@ -5,13 +5,13 @@ using System.Windows.Media;
 namespace VoicePipe.UI;
 
 /// <summary>
-/// 频谱条形可视化控件：接收 float[]（每条 0~1）绘制柱状频谱。
-/// 画刷缓存 + 圆角矩形，随主题色（LineBrush）变化。
+/// 顺滑圆角柱状频谱控件：配合 60fps 阻尼频谱数据，呈现类似网页 Demo 的现代圆角柱状跳动效果。
 /// </summary>
 public class SpectrumControl : Control
 {
     private Brush? _cachedBrushRef;
     private Brush? _cachedFill;
+    private Brush? _cachedBaseFill;
 
     public static readonly DependencyProperty SpectrumDataProperty =
         DependencyProperty.Register(nameof(SpectrumData), typeof(float[]),
@@ -42,6 +42,8 @@ public class SpectrumControl : Control
         base.OnRender(dc);
 
         double w = ActualWidth, h = ActualHeight;
+        if (w <= 0 || h <= 0) return;
+
         dc.DrawRectangle(Background ?? Brushes.Transparent, null, new Rect(0, 0, w, h));
 
         var data = SpectrumData;
@@ -50,25 +52,36 @@ public class SpectrumControl : Control
         var brush = LineBrush ?? Brushes.White;
         if (_cachedFill == null || !ReferenceEquals(_cachedBrushRef, brush))
         {
-            _cachedFill = brush;
+            Color c = brush is SolidColorBrush scb ? scb.Color : Colors.White;
+            var active = new SolidColorBrush(Color.FromArgb(224, c.R, c.G, c.B));
+            active.Freeze();
+            var rest = new SolidColorBrush(Color.FromArgb(56, c.R, c.G, c.B));
+            rest.Freeze();
+            _cachedFill = active;
+            _cachedBaseFill = rest;
             _cachedBrushRef = brush;
         }
 
-        int n = data.Length;
-        double gap = 2.0;
-        double barW = (w - gap * (n - 1)) / n;
-        if (barW < 1) barW = 1;
+        const double padX = 8.0;
+        const double padY = 8.0;
+        double drawW = Math.Max(1, w - padX * 2);
+        double drawH = Math.Max(4, h - padY * 2);
 
-        for (int i = 0; i < n; i++)
+        // 40 条现代宽间距圆角柱（与网页 Demo 观感一致）
+        int bars = Math.Min(40, data.Length);
+        const double gap = 3.0;
+        double barW = (drawW - gap * (bars - 1)) / bars;
+        if (barW < 2.0) barW = 2.0;
+
+        for (int i = 0; i < bars; i++)
         {
-            double v = data[i];
-            if (v < 0) v = 0; else if (v > 1) v = 1;
-            double barH = v * h;
-            double x = i * (barW + gap);
-            double y = h - barH;
-            // 圆角柱
-            double r = System.Math.Min(barW / 2, 2);
-            dc.DrawRoundedRectangle(_cachedFill, null, new Rect(x, y, barW, barH), r, r);
+            int srcIdx = (int)((double)i * data.Length / bars);
+            double v = Math.Clamp(data[srcIdx], 0f, 1f);
+            double barH = Math.Max(2.5, v * drawH);
+            double x = padX + i * (barW + gap);
+            double y = h - padY - barH;
+            double r = Math.Min(barW * 0.5, 2.5);
+            dc.DrawRoundedRectangle(v > 0.01 ? _cachedFill : _cachedBaseFill, null, new Rect(x, y, barW, barH), r, r);
         }
     }
 }

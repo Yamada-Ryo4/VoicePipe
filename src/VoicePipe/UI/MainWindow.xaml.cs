@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -5,19 +7,28 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using Hardcodet.Wpf.TaskbarNotification;
+using Serilog.Events;
 using VoicePipe.Services;
+using VoicePipe.Sinks;
 
 namespace VoicePipe.UI;
 
 public partial class MainWindow : Window
 {
+    private enum ActiveTab { Mixer, Settings, Logs }
+    private ActiveTab _activeTab = ActiveTab.Mixer;
+    private string _activeSettingsTab = "General";
+    private int _inlineLogLines;
+    private const int MaxInlineLogLines = 2000;
     private bool _isDark = true;
+    private bool _sidebarCollapsed;
+    private int _sidebarEpoch;
     private string _currentLang = "zh-CN";
 
+    private ResourceDictionary? _iconsDict;
     private ResourceDictionary? _themeDict;
     private ResourceDictionary? _langDict;      // active language, merged ON TOP (wins lookup)
     private ResourceDictionary? _langBaseDict;  // en-US fallback BASE, kept beneath the active language
-    private LogConsoleWindow?   _consoleWindow;
 
     private const string FallbackLang = "en-US";
 
@@ -30,41 +41,105 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
-        // ★ 修复冷启动黑屏：资源字典加载前 Background 的 DynamicResource 解析为 null（透明/黑）。
-        //   InitializeComponent 后立即设硬编码 fallback；UpdateResourceDictionaries 加载主题后
-        //   重新 SetResourceReference 让 DynamicResource BgDeepBrush 接管（主题切换也能跟随）。
         InitializeComponent();
-        Background = new SolidColorBrush(Color.FromRgb(0x12, 0x12, 0x12)); // fallback
+        Background = new SolidColorBrush(Color.FromRgb(0x17, 0x19, 0x1D));
 
         var settings = Core.AppSettings.Current;
-        _isDark = settings.IsDarkTheme; // ★ 恢复上次的主题选择
+        _isDark = settings.IsDarkTheme;
         SetLanguage(settings.Language);
-
-        // 同步主题图标/文字
-        ThemeIcon.Text = _isDark ? "🌙" : "☀";
-        string darkLbl = Application.Current.TryFindResource("StrThemeDark") as string ?? "Dark";
-        string lightLbl = Application.Current.TryFindResource("StrThemeLight") as string ?? "Light";
-        ThemeLabel.Text = " " + (_isDark ? darkLbl : lightLbl);
+        UpdateThemeIndicator();
 
         foreach (ComboBoxItem item in LangSelector.Items)
         {
-            if (item.Tag.ToString() == settings.Language)
+            if (item.Tag?.ToString() == settings.Language)
             {
                 LangSelector.SelectedItem = item;
                 break;
             }
         }
 
-        // ★ 窗口聚焦/失焦时切换可视化刷新率（挂后台时降帧省 CPU，波形仍在动）
         Activated   += (_, _) => (DataContext as ViewModels.MainViewModel)?.SetWindowFocused(true);
         Deactivated += (_, _) => (DataContext as ViewModels.MainViewModel)?.SetWindowFocused(false);
 
-        // ★ 拦截未展开 ComboBox 上的鼠标滚轮事件，防止滚动页面时误切音源/麦克风/监听/AEC设备/语言，
-        //   并将滚轮事件向上透传给外层 ScrollViewer，保证页面正常顺滑滚动。
+        // ★ 拦截未展开 ComboBox 上的鼠标滚轮事件，防止滚动页面时误切下拉项并透传至外层 ScrollViewer。
         AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler(OnWindowPreviewMouseWheel), handledEventsToo: false);
 
-        // ★ 窗口句柄就绪后初始化全局热键并注册保存的绑定；同时对账开机自启状态
+        if (DataContext is ViewModels.MainViewModel vm)
+        {
+            vm.PropertyChanged += OnViewModelPropertyChanged;
+            vm.OnLanguageChanged();
+        }
+
+        InitInlineLogs();
+        AecDetailsToggle.Checked += AecDetailsToggle_Checked;
+        Loaded += OnWindowLoaded;
         SourceInitialized += OnSourceInitialized;
+    }
+
+    private void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        // 首次布局：所有分段滑块与折叠面板直接就位（不从 0 长出），尺寸变化时同步重算
+        if (DataContext is ViewModels.MainViewModel vm)
+        {
+            MotionHelper.AnimateCollapsible(MonitorCollapseHost, MonitorChevron, vm.MonitorExpanded, animate: false);
+            MotionHelper.AnimateCollapsible(NoiseGateCollapseHost, NoiseGateChevron, vm.NoiseGateExpanded, animate: false);
+            MotionHelper.AnimateCollapsible(ProxyAddressHost, null, vm.HasProxy, animate: false);
+        }
+        UpdateVizSegment(animate: false);
+        UpdateSettingsTabVisual(animate: false);
+        UpdateProxySegment(animate: false);
+
+        VizSegmentTrack.SizeChanged += (_, args) =>
+        {
+            if (Math.Abs(args.NewSize.Width - args.PreviousSize.Width) > 0.5)
+                UpdateVizSegment(animate: false);
+        };
+        SettingsTabTrack.SizeChanged += (_, args) =>
+        {
+            if (Math.Abs(args.NewSize.Width - args.PreviousSize.Width) > 0.5)
+                UpdateSettingsTabVisual(animate: false);
+        };
+        ProxySegmentTrack.SizeChanged += (_, args) =>
+        {
+            if (Math.Abs(args.NewSize.Width - args.PreviousSize.Width) > 0.5)
+                UpdateProxySegment(animate: false);
+        };
+        ProxySegmentTrack.IsVisibleChanged += (_, args) =>
+        {
+            if (args.NewValue is true)
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (DataContext is ViewModels.MainViewModel m)
+                        MotionHelper.AnimateCollapsible(ProxyAddressHost, null, m.HasProxy, animate: false);
+                    UpdateProxySegment(animate: false);
+                }, System.Windows.Threading.DispatcherPriority.Loaded);
+        };
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (DataContext is not ViewModels.MainViewModel vm) return;
+        switch (e.PropertyName)
+        {
+            case nameof(ViewModels.MainViewModel.ShowSpectrum):
+                Dispatcher.InvokeAsync(() => UpdateVizSegment(animate: true));
+                break;
+            case nameof(ViewModels.MainViewModel.MonitorExpanded):
+                Dispatcher.InvokeAsync(() =>
+                    MotionHelper.AnimateCollapsible(MonitorCollapseHost, MonitorChevron, vm.MonitorExpanded, animate: true));
+                break;
+            case nameof(ViewModels.MainViewModel.NoiseGateExpanded):
+                Dispatcher.InvokeAsync(() =>
+                    MotionHelper.AnimateCollapsible(NoiseGateCollapseHost, NoiseGateChevron, vm.NoiseGateExpanded, animate: true));
+                break;
+            case nameof(ViewModels.MainViewModel.ProxyMode):
+                Dispatcher.InvokeAsync(() =>
+                {
+                    UpdateProxySegment(animate: true);
+                    MotionHelper.AnimateCollapsible(ProxyAddressHost, null, vm.HasProxy, animate: true);
+                });
+                break;
+        }
     }
 
     internal static void OnWindowPreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -111,9 +186,8 @@ public partial class MainWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         var settings = Core.AppSettings.Current;
+        DwmHelper.ApplyTitleBarTheme(this, _isDark);
 
-        // 托盘图标：从 exe 已嵌入的图标提取（GDI+，宽容），避免 WPF 严格解码器拒绝 .ico 导致崩溃。
-        // try-catch 兜底：即使失败也只是托盘无图标，绝不影响启动。
         try
         {
             var exePath = Environment.ProcessPath;
@@ -125,19 +199,15 @@ public partial class MainWindow : Window
             Serilog.Log.Warning(ex, "托盘图标加载失败，使用默认");
         }
 
-        // 初始化热键管理器（挂到本窗口的消息泵）
         var hwnd = new WindowInteropHelper(this).Handle;
         _hotkeys.Initialize(hwnd);
         _hotkeys.HotkeyPressed += OnHotkeyPressed;
-        // ★ 初始注册时也要把冲突状态记下，传给 InitSettings 在 UI 上正确显示
         bool muteOk     = _hotkeys.Register(HotkeyManager.Action.ToggleMute, settings.MuteHotkey);
         bool pipelineOk = _hotkeys.Register(HotkeyManager.Action.TogglePipeline, settings.PipelineHotkey);
 
-        // 注入设置服务到 ViewModel（内嵌设置面板用），并把初始冲突状态传过去
         if (DataContext is ViewModels.MainViewModel vm)
         {
             vm.InitSettings(_hotkeys, _autoStart);
-            // 仅当热键真有设值且注册失败时才标冲突；未设置（None）的不算
             vm.MuteHotkeyConflict     = settings.MuteHotkey.IsSet     && !muteOk;
             vm.PipelineHotkeyConflict = settings.PipelineHotkey.IsSet && !pipelineOk;
             if (vm.MuteHotkeyConflict || vm.PipelineHotkeyConflict)
@@ -145,11 +215,8 @@ public partial class MainWindow : Window
                     vm.MuteHotkeyConflict, vm.PipelineHotkeyConflict);
         }
 
-        // 对账开机自启：以注册表实际状态为准回写持久化意图
         try { settings.AutoStartBoot = _autoStart.IsEnabled(); } catch { }
 
-        // ★ 开机静默到托盘：仅当随系统启动（带 --boot 参数）时才 Hide，
-        //   手动打开时不 Hide（否则每次手动开都要从托盘还原，且冷启动黑屏）。
         bool isBootLaunch = Environment.GetCommandLineArgs().Contains("--boot", StringComparer.OrdinalIgnoreCase);
         if (isBootLaunch && settings.StartMinimized && settings.MinimizeToTray)
         {
@@ -166,7 +233,6 @@ public partial class MainWindow : Window
         {
             case HotkeyManager.Action.ToggleMute:
                 vm.ToggleMicMute();
-                // ★ 托盘气泡提示：游戏全屏看不到界面时，确认静音状态切换
                 ShowTrayTip(vm.IsMicMuted
                     ? (Application.Current.TryFindResource("StrTipMicMuted") as string ?? "Microphone muted")
                     : (Application.Current.TryFindResource("StrTipMicUnmuted") as string ?? "Microphone unmuted"));
@@ -194,21 +260,14 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>用托盘气泡显示一条短提示（热键触发时，游戏全屏也能看到系统通知）。</summary>
     private void ShowTrayTip(string message)
     {
         try { TrayIcon?.ShowBalloonTip("VoicePipe", message, Hardcodet.Wpf.TaskbarNotification.BalloonIcon.None); }
-        catch { /* 气泡失败不影响功能 */ }
+        catch { }
     }
 
-    /// <summary>
-    /// 关闭请求：MinimizeToTray=true 时缩到托盘（取消关闭、隐藏窗口、管线继续运行）；
-    /// 否则执行完整清理并退出。托盘"退出"会先置 _realExit=true 再关闭。(Req 3.1, 3.5, 3.6)
-    /// </summary>
     private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
     {
-        // Application.Shutdown ignores a Closing cancellation, so an explicit shutdown must
-        // enter cleanup even when the usual close-to-tray preference is enabled.
         if (!_realExit && !App.IsShutdownRequested && Core.AppSettings.Current.MinimizeToTray)
         {
             e.Cancel = true;
@@ -228,33 +287,27 @@ public partial class MainWindow : Window
         try { _hotkeys.HotkeyPressed -= OnHotkeyPressed; _hotkeys.Dispose(); } catch { }
         if (DataContext is ViewModels.MainViewModel vm)
         {
+            vm.PropertyChanged -= OnViewModelPropertyChanged;
             try { vm.Cleanup(); } catch { }
         }
-        _consoleWindow?.Close();
+        InMemoryLogSink.OnLogEmitted -= OnInlineLogEmitted;
         try { TrayIcon?.Dispose(); } catch { }
 
-        // Calling Shutdown from a normal Close is idempotent. WPF does not cancel Shutdown
-        // through Closing; the guard only prevents cleanup from running twice.
         if (!App.IsShutdownRequested)
             App.RequestShutdown();
     }
 
-    /// <summary>
-    /// 触摸滑动到边界时阻止窗口抖动（rubber-band 反馈）。
-    /// </summary>
     private void Window_ManipulationBoundaryFeedback(object sender, System.Windows.Input.ManipulationBoundaryFeedbackEventArgs e)
     {
         e.Handled = true;
     }
 
-    // ── 系统托盘：还原 / 退出 ──
+    // ── 系统托盘 ──
     private void Tray_Restore(object sender, RoutedEventArgs e)
     {
         Serilog.Log.Information("托盘：还原窗口");
         Show();
         WindowState = WindowState.Normal;
-        // ★ 修复从托盘还原黑屏：Show() 后 WPF 需要完成一次 layout/render pass 才能画出内容。
-        //   强制 Dispatcher 以 Render 优先级刷新，确保内容渲染完再 Activate（避免用户看到黑屏）。
         Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Render, () => { });
         Activate();
     }
@@ -266,16 +319,277 @@ public partial class MainWindow : Window
         Close();
     }
 
-    // ── 音量重置：App=70% Mic=100%（默认值）──
-    private void ResetVolume_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    // ── 侧栏导航与过阻尼收放（收起先淡出文字防挤压，再阻尼缩宽）──
+    private void NavMixer_Click(object sender, RoutedEventArgs e) => SwitchTab(ActiveTab.Mixer);
+    private void NavSettings_Click(object sender, RoutedEventArgs e) => SwitchTab(ActiveTab.Settings);
+    private void NavLogs_Click(object sender, RoutedEventArgs e) => SwitchTab(ActiveTab.Logs);
+
+    private void SidebarCable_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not ViewModels.MainViewModel vm) return;
-        vm.AppGain = 0.70f;
-        vm.MicGain = 1.0f;
-        Serilog.Log.Information("音量已重置为默认值 App=70% Mic=100%");
+        SwitchTab(ActiveTab.Settings);
+        SelectSettingsTab("Troubleshoot", animate: true);
     }
 
-    // ── 热键重置：把两个热键都清为"未设置"（None），并注销已注册的全局热键 ──
+    private void SwitchTab(ActiveTab target)
+    {
+        if (_activeTab == target) return;
+        int prevOrder = (int)_activeTab;
+        _activeTab = target;
+        if (DataContext is ViewModels.MainViewModel vm)
+            vm.ShowSettings = target == ActiveTab.Settings;
+
+        UpdateNavHighlight(target);
+        AnimateTabSwitch(target, forward: (int)target > prevOrder);
+
+        if (target == ActiveTab.Settings)
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                UpdateSettingsTabVisual(animate: false);
+                UpdateProxySegment(animate: false);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+        else if (target == ActiveTab.Logs && CbInlineAutoScroll.IsChecked == true)
+        {
+            InlineLogBox.CaretIndex = InlineLogBox.Text.Length;
+            InlineLogBox.ScrollToEnd();
+        }
+    }
+
+    private void UpdateNavHighlight(ActiveTab active)
+    {
+        var tabs = new (ActiveTab Tab, Button Btn)[]
+        {
+            (ActiveTab.Mixer, NavMixerBtn),
+            (ActiveTab.Settings, NavSettingsBtn),
+            (ActiveTab.Logs, NavLogsBtn)
+        };
+        foreach (var (tab, btn) in tabs)
+        {
+            bool isActive = tab == active;
+            btn.SetResourceReference(BackgroundProperty, isActive ? "BgSecondaryBrush" : "Transparent");
+            btn.SetResourceReference(ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecBrush");
+        }
+    }
+
+    private void ToggleSidebar_Click(object sender, RoutedEventArgs e)
+    {
+        _sidebarCollapsed = !_sidebarCollapsed;
+        int epoch = ++_sidebarEpoch;
+        var labels = new UIElement[]
+        {
+            SidebarBrandTitle, SidebarBrandVersion,
+            NavMixerLabel, NavSettingsLabel, NavLogsLabel,
+            SidebarCableText, ThemeLabel
+        };
+
+        double targetW = _sidebarCollapsed ? 64 : 200;
+
+        if (!MotionHelper.AnimationsEnabled)
+        {
+            SidebarHost.BeginAnimation(WidthProperty, null);
+            SidebarHost.Width = targetW;
+            var vis = _sidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
+            foreach (var el in labels)
+            {
+                el.BeginAnimation(OpacityProperty, null);
+                el.Opacity = _sidebarCollapsed ? 0 : 1;
+                el.Visibility = vis;
+            }
+            ApplySidebarLayout(_sidebarCollapsed);
+            return;
+        }
+
+        if (_sidebarCollapsed)
+        {
+            // 先 60ms 淡出文字，在 BeginAnimation 之前绑定 Completed（WPF BeginAnimation 会克隆动画对象），
+            // 文字刚隐去即刻切为垂直堆叠居中布局，再阻尼收窄至 64px
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var fade = new DoubleAnimation(0, new Duration(TimeSpan.FromMilliseconds(60)))
+                {
+                    EasingFunction = MotionHelper.CreateExitEase()
+                };
+                if (i == labels.Length - 1)
+                {
+                    fade.Completed += (_, _) =>
+                    {
+                        if (_sidebarEpoch != epoch || !_sidebarCollapsed) return;
+                        foreach (var el in labels) el.Visibility = Visibility.Collapsed;
+                        ApplySidebarLayout(collapsed: true);
+                    };
+                }
+                labels[i].BeginAnimation(OpacityProperty, fade);
+            }
+            var wAnim = new DoubleAnimation(targetW, new Duration(TimeSpan.FromMilliseconds(220)))
+            {
+                BeginTime = TimeSpan.FromMilliseconds(40),
+                EasingFunction = MotionHelper.CreateSnapEase()
+            };
+            SidebarHost.BeginAnimation(WidthProperty, wAnim);
+        }
+        else
+        {
+            ApplySidebarLayout(collapsed: false);
+            foreach (var el in labels)
+            {
+                el.BeginAnimation(OpacityProperty, null);
+                el.Visibility = Visibility.Visible;
+                el.Opacity = 0;
+            }
+            var wAnim = new DoubleAnimation(targetW, new Duration(TimeSpan.FromMilliseconds(260)))
+            {
+                EasingFunction = MotionHelper.CreateSnapEase()
+            };
+            SidebarHost.BeginAnimation(WidthProperty, wAnim);
+
+            foreach (var el in labels)
+            {
+                var fade = new DoubleAnimation(0, 1, new Duration(TimeSpan.FromMilliseconds(140)))
+                {
+                    BeginTime = TimeSpan.FromMilliseconds(70),
+                    EasingFunction = MotionHelper.CreateSnapEase()
+                };
+                el.BeginAnimation(OpacityProperty, fade);
+            }
+        }
+    }
+
+    private void ApplySidebarLayout(bool collapsed)
+    {
+        var navAlign = collapsed ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        var navPad = collapsed ? new Thickness(0) : new Thickness(12, 0, 12, 0);
+
+        SidebarBrandHeader.Margin = collapsed ? new Thickness(0, 0, 0, 24) : new Thickness(4, 0, 4, 24);
+        SidebarLogoBox.HorizontalAlignment = collapsed ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        Grid.SetColumnSpan(SidebarLogoBox, collapsed ? 3 : 1);
+
+        foreach (var btn in new[] { NavMixerBtn, NavSettingsBtn, NavLogsBtn, SidebarCableBtn, ThemeToggleBtn })
+        {
+            btn.HorizontalContentAlignment = navAlign;
+            btn.Padding = navPad;
+        }
+
+        if (collapsed)
+        {
+            // 收起态：主题切换与展开按钮上下堆叠，各占满 40×32 居中点击区，零挤压、零重叠
+            Grid.SetRow(ThemeToggleBtn, 0);
+            Grid.SetColumn(ThemeToggleBtn, 0);
+            Grid.SetColumnSpan(ThemeToggleBtn, 2);
+
+            Grid.SetRow(SidebarCollapseBtn, 1);
+            Grid.SetColumn(SidebarCollapseBtn, 0);
+            Grid.SetColumnSpan(SidebarCollapseBtn, 2);
+            SidebarCollapseBtn.Width = double.NaN;
+            SidebarCollapseBtn.Margin = new Thickness(0, 4, 0, 0);
+        }
+        else
+        {
+            Grid.SetRow(ThemeToggleBtn, 0);
+            Grid.SetColumn(ThemeToggleBtn, 0);
+            Grid.SetColumnSpan(ThemeToggleBtn, 1);
+
+            Grid.SetRow(SidebarCollapseBtn, 0);
+            Grid.SetColumn(SidebarCollapseBtn, 1);
+            Grid.SetColumnSpan(SidebarCollapseBtn, 1);
+            SidebarCollapseBtn.Width = 32;
+            SidebarCollapseBtn.Margin = new Thickness(4, 0, 0, 0);
+        }
+    }
+
+    // ── 分段指示块（波形/频谱、设置分组 Tab、代理模式；保持统一字重杜绝宽度抖动取消动画）──
+    private void UpdateVizSegment(bool animate)
+    {
+        bool spectrum = (DataContext as ViewModels.MainViewModel)?.ShowSpectrum == true;
+        Button activeBtn = spectrum ? BtnVizSpectrum : BtnVizWave;
+        Button inactiveBtn = spectrum ? BtnVizWave : BtnVizSpectrum;
+
+        activeBtn.SetResourceReference(ForegroundProperty, "PrimaryFgBrush");
+        inactiveBtn.SetResourceReference(ForegroundProperty, "TextSecBrush");
+
+        MotionHelper.MoveSegmentIndicator(VizSegmentPill, activeBtn, VizSegmentTrack, animate);
+    }
+
+    private void SettingsTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button clicked || clicked.Tag is not string tab) return;
+        SelectSettingsTab(tab, animate: true);
+    }
+
+    private void SelectSettingsTab(string tab, bool animate)
+    {
+        _activeSettingsTab = tab;
+        SettingsTabGeneral.Visibility      = tab == "General"      ? Visibility.Visible : Visibility.Collapsed;
+        SettingsTabTroubleshoot.Visibility = tab == "Troubleshoot" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsTabUpdates.Visibility      = tab == "Updates"      ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateSettingsTabVisual(animate);
+        if (tab == "Updates")
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (DataContext is ViewModels.MainViewModel m)
+                    MotionHelper.AnimateCollapsible(ProxyAddressHost, null, m.HasProxy, animate: false);
+                UpdateProxySegment(animate: false);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void UpdateSettingsTabVisual(bool animate)
+    {
+        Button target = _activeSettingsTab switch
+        {
+            "Troubleshoot" => TabBtnTroubleshoot,
+            "Updates"      => TabBtnUpdates,
+            _              => TabBtnGeneral
+        };
+        foreach (var btn in new[] { TabBtnGeneral, TabBtnTroubleshoot, TabBtnUpdates })
+        {
+            bool active = ReferenceEquals(btn, target);
+            btn.SetResourceReference(ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecBrush");
+        }
+        MotionHelper.MoveSegmentIndicator(SettingsTabPill, target, SettingsTabTrack, animate);
+    }
+
+    private void UpdateProxySegment(bool animate)
+    {
+        string mode = (DataContext as ViewModels.MainViewModel)?.ProxyMode ?? "none";
+        Button target = mode.ToLowerInvariant() switch
+        {
+            "http"      => BtnProxyHttp,
+            "socks5"    => BtnProxySocks5,
+            "urlprefix" => BtnProxyUrlPrefix,
+            _           => BtnProxyNone
+        };
+        foreach (var btn in new[] { BtnProxyNone, BtnProxyHttp, BtnProxySocks5, BtnProxyUrlPrefix })
+        {
+            bool active = ReferenceEquals(btn, target);
+            btn.SetResourceReference(ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecBrush");
+        }
+        MotionHelper.MoveSegmentIndicator(ProxySegmentPill, target, ProxySegmentTrack, animate);
+    }
+
+    private void MuteMic_Click(object sender, RoutedEventArgs e)
+    {
+        (DataContext as ViewModels.MainViewModel)?.ToggleMicMute();
+    }
+
+    private void SetVizWave_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is ViewModels.MainViewModel vm) vm.ShowSpectrum = false;
+    }
+
+    private void SetVizSpectrum_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is ViewModels.MainViewModel vm) vm.ShowSpectrum = true;
+    }
+
+    private void ResetVolume_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ViewModels.MainViewModel vm) return;
+        vm.AppGain = 0.30f;
+        vm.MicGain = 1.0f;
+        Serilog.Log.Information("音量已重置为默认值 App=30% Mic=100%");
+    }
+
     private void ResetHotkeys_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is not ViewModels.MainViewModel vm) return;
@@ -283,7 +597,6 @@ public partial class MainWindow : Window
         Serilog.Log.Information("热键已重置为未设置");
     }
 
-    // ── VB-Cable 驱动修复（防双击重入）──
     private async void RepairVbCable_Click(object sender, RoutedEventArgs e)
     {
         if (_repairingVbCable || DataContext is not ViewModels.MainViewModel vm) return;
@@ -302,95 +615,168 @@ public partial class MainWindow : Window
         }
     }
 
-    // ── 首次使用引导："知道了"关闭并持久化 ──
     private void GuideGotIt_Click(object sender, RoutedEventArgs e)
     {
         (DataContext as ViewModels.MainViewModel)?.DismissFirstRunGuide();
         Serilog.Log.Information("首次使用引导已关闭");
     }
 
-    // ── 设置面板切换（主页面内嵌视图 + 滑动淡入淡出动画）──
-    private void ToggleSettings_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void AecDetailsToggle_Checked(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not ViewModels.MainViewModel vm) return;
-        vm.ShowSettings = !vm.ShowSettings;
-        Serilog.Log.Information("设置面板: {State}", vm.ShowSettings ? "打开" : "关闭");
-        AnimateSettings(vm.ShowSettings);
+        MotionHelper.AnimatePanelEntrance(AecDetailsPanel);
     }
 
-    /// <summary>
-    /// 设置页切入/切出动画（前进/后退镜像，符合直觉）：
-    /// 进入设置（前进）：设置页从右侧滑入+淡入，主内容向左滑出+淡出；
-    /// 返回（后退）：主内容从左侧滑入+淡入，设置页向右滑出+淡出（与进入完全镜像）。
-    /// </summary>
-    private void AnimateSettings(bool showSettings)
+    private void AnimateTabSwitch(ActiveTab target, bool forward)
     {
+        MainContentView.Visibility = target == ActiveTab.Mixer ? Visibility.Visible : Visibility.Collapsed;
+        SettingsView.Visibility    = target == ActiveTab.Settings ? Visibility.Visible : Visibility.Collapsed;
+        LogsView.Visibility        = target == ActiveTab.Logs ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!MotionHelper.AnimationsEnabled) return;
+
         var dur = new Duration(TimeSpan.FromMilliseconds(220));
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        const double slide = 40;
+        var ease = MotionHelper.CreateSnapEase();
+        double inFrom = forward ? 12 : -12;
 
-        // ★ 方向随前进/后退镜像：
-        //   前进(进设置): 新页从右(+slide)进，旧页向左(-slide)出
-        //   后退(返回):   新页从左(-slide)进，旧页向右(+slide)出
-        double inFrom = showSettings ? slide : -slide;
-        double outTo  = showSettings ? -slide : slide;
-
-        View incoming = showSettings
-            ? new View(SettingsView, SettingsTransform)
-            : new View(MainContentView, MainContentTransform);
-        View outgoing = showSettings
-            ? new View(MainContentView, MainContentTransform)
-            : new View(SettingsView, SettingsTransform);
-
-        // 进入视图：从 inFrom 滑到 0，透明度 0→1
-        incoming.Element.Visibility = Visibility.Visible;
-        incoming.Transform.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty,
+        TranslateTransform tr = target switch
+        {
+            ActiveTab.Settings => SettingsTransform,
+            ActiveTab.Logs     => LogsTransform,
+            _                  => MainContentTransform
+        };
+        tr.BeginAnimation(TranslateTransform.XProperty,
             new DoubleAnimation(inFrom, 0, dur) { EasingFunction = ease });
-        incoming.Element.BeginAnimation(OpacityProperty,
-            new DoubleAnimation(0, 1, dur) { EasingFunction = ease });
-
-        // 退出视图：滑到 outTo，透明度 1→0，动画结束后隐藏
-        outgoing.Transform.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty,
-            new DoubleAnimation(0, outTo, dur) { EasingFunction = ease });
-        var fadeOut = new DoubleAnimation(1, 0, dur) { EasingFunction = ease };
-        var hideTarget = outgoing.Element;
-        fadeOut.Completed += (_, _) => { if (hideTarget.Opacity == 0) hideTarget.Visibility = Visibility.Collapsed; };
-        outgoing.Element.BeginAnimation(OpacityProperty, fadeOut);
     }
 
-    private readonly record struct View(FrameworkElement Element, System.Windows.Media.TranslateTransform Transform);
+    private void OpenConsole_Click(object sender, RoutedEventArgs e) => SwitchTab(ActiveTab.Logs);
 
-    private void OpenConsole_Click(object sender, System.Windows.RoutedEventArgs e)
+    // ── 内嵌实时日志（InMemoryLogSink 订阅 + 清晰复制结果反馈）──
+    private string FormatLogCount(int count)
     {
-        if (_consoleWindow == null || !_consoleWindow.IsLoaded)
+        string fmt = Application.Current?.TryFindResource("StrLogLinesFormat") as string ?? "{0} lines";
+        return string.Format(fmt, count);
+    }
+
+    private void InitInlineLogs()
+    {
+        var history = InMemoryLogSink.GetHistory();
+        if (history.Count > 0)
         {
-            Serilog.Log.Information("打开实时日志控制台");
-            _consoleWindow = new LogConsoleWindow();
-            _consoleWindow.Show();
+            var sb = new StringBuilder();
+            foreach (var (text, _) in history) sb.AppendLine(text);
+            InlineLogBox.Text = sb.ToString();
+            _inlineLogLines = history.Count;
+            TbInlineLogStatus.Text = FormatLogCount(_inlineLogLines);
+            InlineLogBox.CaretIndex = InlineLogBox.Text.Length;
+            InlineLogBox.ScrollToEnd();
         }
         else
         {
-            _consoleWindow.Activate();
-            if (_consoleWindow.WindowState == WindowState.Minimized)
-                _consoleWindow.WindowState = WindowState.Normal;
+            TbInlineLogStatus.Text = FormatLogCount(0);
         }
+        InMemoryLogSink.OnLogEmitted += OnInlineLogEmitted;
     }
 
-    private void ToggleTheme_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void OnInlineLogEmitted(string text, LogEventLevel level)
+    {
+        try { Dispatcher.InvokeAsync(() => AppendInlineLog(text)); } catch { }
+    }
+
+    private void AppendInlineLog(string text)
+    {
+        InlineLogBox.AppendText(text + "\r\n");
+        _inlineLogLines++;
+
+        if (_inlineLogLines > MaxInlineLogLines)
+        {
+            var lines = InlineLogBox.Text.Split('\n');
+            int keep = MaxInlineLogLines * 3 / 4;
+            int skip = lines.Length - keep;
+            if (skip > 0)
+            {
+                InlineLogBox.Text = string.Join("\n", lines[skip..]);
+                _inlineLogLines = InlineLogBox.Text.Length == 0 ? 0
+                    : InlineLogBox.Text.Split('\n').Length - (InlineLogBox.Text.EndsWith("\n") ? 1 : 0);
+            }
+        }
+
+        if (_activeTab == ActiveTab.Logs && CbInlineAutoScroll.IsChecked == true)
+        {
+            InlineLogBox.CaretIndex = InlineLogBox.Text.Length;
+            InlineLogBox.ScrollToEnd();
+        }
+        TbInlineLogStatus.Text = FormatLogCount(_inlineLogLines);
+    }
+
+    private void InlineLogClear_Click(object sender, RoutedEventArgs e)
+    {
+        InlineLogBox.Clear();
+        _inlineLogLines = 0;
+        TbInlineLogStatus.Text = FormatLogCount(0);
+    }
+
+    private void InlineLogCopy_Click(object sender, RoutedEventArgs e)
+    {
+        var history = InMemoryLogSink.GetHistory();
+        var all = string.Join("\r\n", history.Select(h => h.Text));
+        if (string.IsNullOrEmpty(all))
+        {
+            TbInlineLogStatus.Text = FormatLogCount(0);
+            return;
+        }
+
+        int attempt = 0;
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        timer.Tick += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetDataObject(all, true);
+                string copied = Application.Current?.TryFindResource("StrLogCopied") as string ?? "Copied";
+                TbInlineLogStatus.Text = $"{FormatLogCount(_inlineLogLines)} · {copied}";
+                timer.Stop();
+            }
+            catch
+            {
+                attempt++;
+                if (attempt >= 20)
+                {
+                    try
+                    {
+                        string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "voicepipe_log.txt");
+                        System.IO.File.WriteAllText(tmp, all);
+                        TbInlineLogStatus.Text = tmp;
+                    }
+                    catch { }
+                    timer.Stop();
+                }
+            }
+        };
+        timer.Start();
+    }
+
+    private void ToggleTheme_Click(object sender, RoutedEventArgs e)
     {
         _isDark = !_isDark;
         UpdateResourceDictionaries();
+        UpdateThemeIndicator();
+        DwmHelper.ApplyTitleBarTheme(this, _isDark);
 
-        ThemeIcon.Text = _isDark ? "🌙" : "☀";
-        string dark = Application.Current.TryFindResource("StrThemeDark") as string ?? "Dark";
-        string light = Application.Current.TryFindResource("StrThemeLight") as string ?? "Light";
-        ThemeLabel.Text = " " + (_isDark ? dark : light);
-
-        // ★ 持久化主题选择（共享单例，不会覆盖其他字段）
         var settings = Core.AppSettings.Current;
         settings.IsDarkTheme = _isDark;
         settings.Save();
         Serilog.Log.Information("主题切换: {Theme}", _isDark ? "暗色" : "亮色");
+    }
+
+    private void UpdateThemeIndicator()
+    {
+        string iconKey = _isDark ? "IconMoon" : "IconSun";
+        if (Application.Current?.TryFindResource(iconKey) is Geometry g)
+            ThemePath.Data = g;
+        string dark = Application.Current?.TryFindResource("StrThemeDark") as string ?? "Dark";
+        string light = Application.Current?.TryFindResource("StrThemeLight") as string ?? "Light";
+        ThemeLabel.Text = _isDark ? dark : light;
+        ThemeToggleBtn.ToolTip = ThemeLabel.Text;
     }
 
     private void Language_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -406,11 +792,15 @@ public partial class MainWindow : Window
                 settings.Save();
                 Serilog.Log.Information("语言切换: {Lang}", newLang);
 
-                // Update theme button label and ViewModel localized device labels immediately after lang change
-                string dark = Application.Current?.TryFindResource("StrThemeDark") as string ?? "Dark";
-                string light = Application.Current?.TryFindResource("StrThemeLight") as string ?? "Light";
-                ThemeLabel.Text = " " + (_isDark ? dark : light);
+                UpdateThemeIndicator();
+                TbInlineLogStatus.Text = FormatLogCount(_inlineLogLines);
                 (DataContext as ViewModels.MainViewModel)?.OnLanguageChanged();
+                Dispatcher.InvokeAsync(() =>
+                {
+                    UpdateVizSegment(animate: false);
+                    UpdateSettingsTabVisual(animate: false);
+                    UpdateProxySegment(animate: false);
+                }, System.Windows.Threading.DispatcherPriority.Loaded);
             }
         }
     }
@@ -421,9 +811,27 @@ public partial class MainWindow : Window
         UpdateResourceDictionaries();
     }
 
+    private static readonly Uri EmbeddedFontsBaseUri = new("pack://application:,,,/VoicePipe;component/assets/fonts/");
+
+    private static FontFamily BuildFontFamilyForLanguage(string langCode) => langCode switch
+    {
+        "zh-TW" => new FontFamily(EmbeddedFontsBaseUri, "./#Inter, Segoe UI Variable Text, Microsoft JhengHei UI, Segoe UI"),
+        "ja-JP" => new FontFamily(EmbeddedFontsBaseUri, "./#Inter, Segoe UI Variable Text, Yu Gothic UI, Meiryo UI, Segoe UI"),
+        "ko-KR" => new FontFamily(EmbeddedFontsBaseUri, "./#Inter, Segoe UI Variable Text, Malgun Gothic, Segoe UI"),
+        "en-US" => new FontFamily(EmbeddedFontsBaseUri, "./#Inter, Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"),
+        _       => new FontFamily(EmbeddedFontsBaseUri, "./#Inter, Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"),
+    };
+
     private void UpdateResourceDictionaries()
     {
         var merged = Application.Current.Resources.MergedDictionaries;
+
+        if (_iconsDict == null || !merged.Contains(_iconsDict))
+        {
+            var icons = new ResourceDictionary { Source = new Uri("Themes/Icons.xaml", UriKind.Relative) };
+            merged.Insert(0, icons);
+            _iconsDict = icons;
+        }
 
         var newTheme = new ResourceDictionary
         {
@@ -436,9 +844,6 @@ public partial class MainWindow : Window
             merged.Add(newTheme);
         _themeDict = newTheme;
 
-        // en-US fallback BASE: always merged beneath the active language so any key missing
-        // from the active language resolves to en-US. WPF searches merged dictionaries in
-        // reverse order, so this base must remain BEFORE (beneath) the active-language dict.
         if (_langBaseDict == null || !merged.Contains(_langBaseDict))
         {
             var baseLang = new ResourceDictionary
@@ -449,9 +854,6 @@ public partial class MainWindow : Window
             _langBaseDict = baseLang;
         }
 
-        // Active language, merged ON TOP of the fallback base so its keys win the lookup.
-        // If _currentLang is invalid or missing (e.g. corrupt config), safely fall back to en-US
-        // rather than throwing an unhandled IOException during startup.
         ResourceDictionary newLang;
         try
         {
@@ -476,16 +878,13 @@ public partial class MainWindow : Window
             merged.Add(newLang);
         _langDict = newLang;
 
-        // ★ 修复冷启动黑屏：主题/语言字典加载完毕后，让 Background 切回 DynamicResource。
-        //   构造函数里设了硬编码 fallback #121212，现在资源已就绪，SetResourceReference 让
-        //   BgDeepBrush DynamicResource 接管（主题切换也能跟随）。
+        Application.Current.Resources["AppFontFamily"] = BuildFontFamilyForLanguage(_currentLang);
         SetResourceReference(BackgroundProperty, "BgDeepBrush");
     }
 
-    /// <summary>代理模式 RadioButton Click：直接设 ViewModel.ProxyMode（避免双向 binding 循环触发）</summary>
     private void ProxyMode_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.RadioButton rb && rb.Tag is string mode && DataContext is ViewModels.MainViewModel vm)
+        if (sender is FrameworkElement fe && fe.Tag is string mode && DataContext is ViewModels.MainViewModel vm)
             vm.ProxyMode = mode;
     }
 
@@ -506,33 +905,30 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    // ── 降噪标题行点击：折叠/展开卡片（纯 UI，不动 NoiseGateEnabled 功能开关；点 CheckBox 自己除外） ──
-    private void ToggleNoiseGate_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void ToggleNoiseGate_Click(object sender, MouseButtonEventArgs e)
     {
         if (DataContext is not ViewModels.MainViewModel vm) return;
-        if (IsInsideCheckBox(e.OriginalSource as System.Windows.DependencyObject)) return;
+        if (IsInsideCheckBox(e.OriginalSource as DependencyObject)) return;
         vm.NoiseGateExpanded = !vm.NoiseGateExpanded;
     }
 
-    // ── 监听标题行点击：折叠/展开卡片（纯 UI，不动 MonitorEnabled 功能开关；点 CheckBox 自己除外） ──
-    private void ToggleMonitor_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void ToggleMonitor_Click(object sender, MouseButtonEventArgs e)
     {
         if (DataContext is not ViewModels.MainViewModel vm) return;
-        if (IsInsideCheckBox(e.OriginalSource as System.Windows.DependencyObject)) return;
+        if (IsInsideCheckBox(e.OriginalSource as DependencyObject)) return;
         vm.MonitorExpanded = !vm.MonitorExpanded;
     }
 
-    private static bool IsInsideCheckBox(System.Windows.DependencyObject? src)
+    private static bool IsInsideCheckBox(DependencyObject? src)
     {
         while (src != null)
         {
-            if (src is System.Windows.Controls.CheckBox) return true;
-            src = System.Windows.Media.VisualTreeHelper.GetParent(src);
+            if (src is CheckBox) return true;
+            src = GetSafeParent(src);
         }
         return false;
     }
 
-    // ── 麦克风下拉菜单打开/关闭：控制 PeakMonitor 是否临时监听全部麦克风 ──
     private void MicCombo_DropDownOpened(object sender, EventArgs e)
     {
         if (DataContext is ViewModels.MainViewModel vm)

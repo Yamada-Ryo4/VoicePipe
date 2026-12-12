@@ -514,6 +514,56 @@ public sealed class BlockCAuditRegressionTests
         });
     }
 
+    [Fact]
+    public void StoppedPipeline_DoesNotRunStandaloneMonitorWhenMonitorEnabledIsOn()
+    {
+        string tempSettings = Path.Combine(Path.GetTempPath(), $"vp-stop-mon-{Guid.NewGuid():N}.json");
+        try
+        {
+            RunOnStaThreadAsync(async () =>
+            {
+                var settings = new AppSettings
+                {
+                    DenoiseEngineVersion = 2,
+                    MonitorEnabled = true,
+                    MicPassthrough = false,
+                    StoragePath = tempSettings
+                };
+                var vm = new MainViewModel(settings, startBackgroundServices: false);
+                try
+                {
+                    var procs = new List<ProcessInfo> { new(100, "QQ", null) };
+                    var mics = new List<MicInfo> { new("mic-1", "Test Mic") };
+                    var renders = new List<RenderDeviceInfo> { new("hp-1", "Headset") };
+
+                    // Cold start with MonitorEnabled=true and no active mixing stays Idle (no hidden background audio).
+                    vm.ApplyRefreshResults(procs, mics, cableAvail: true, renders);
+                    Assert.Equal(MainViewModel.PipelineUiMode.Idle, vm.CurrentPipelineModeForTest);
+                    Assert.False(vm.IsRunning);
+
+                    // Toggling MonitorEnabled while Idle persists preference without entering StandaloneMonitor.
+                    vm.MonitorEnabled = false;
+                    vm.MonitorEnabled = true;
+                    Assert.Equal(MainViewModel.PipelineUiMode.Idle, vm.CurrentPipelineModeForTest);
+
+                    // Explicit StopAsync clears VbCableActive & output peak even when MonitorEnabled is true.
+                    await vm.Pipeline.StopAsync();
+                    Assert.False(vm.Pipeline.IsVbCableActiveForTest);
+                    Assert.Equal(0f, vm.Pipeline.LastMicOutputPeak);
+                }
+                finally
+                {
+                    vm.Cleanup();
+                }
+            });
+        }
+        finally
+        {
+            foreach (string p in new[] { tempSettings, tempSettings + ".bak" })
+                try { if (File.Exists(p)) File.Delete(p); } catch { }
+        }
+    }
+
     private sealed class ThreadRecordingAggregateCapturer : IAggregateCapturer
     {
         public event EventHandler<LoopbackCapturePacket>? SamplesAvailable;

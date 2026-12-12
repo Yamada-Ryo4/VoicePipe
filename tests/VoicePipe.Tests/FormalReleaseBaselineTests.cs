@@ -28,7 +28,7 @@ public sealed class FormalReleaseBaselineTests
         "AecDiagnostics.cs", "AecOutputTransition.cs", "AudioLifecycleGate.cs", "AudioMixEngine.cs",
         "EndpointMetadataReader.cs", "LoopbackCapturer.cs", "MicCapturer.cs", "MicrophoneFrameProcessor.cs",
         "MonitorOutput.cs", "PeakMonitor.cs", "RenderReferenceCapturer.cs", "RenderReferenceChannel.cs",
-        "RenderReferenceModels.cs", "RingBuffer.cs", "SpeexAecProcessor.cs", "SystemRenderReferenceManager.cs",
+        "RenderReferenceModels.cs", "RingBuffer.cs", "SpectrumAnalyzer.cs", "SpeexAecProcessor.cs", "SystemRenderReferenceManager.cs",
         "TimestampedWasapiCapture.cs", "VirtualMicWriter.cs", "WebRtcAecProcessor.cs"
     };
 
@@ -59,7 +59,7 @@ public sealed class FormalReleaseBaselineTests
     }
 
     [Fact]
-    public void WithdrawnAudioExperimentsAreAbsentAndVersionAndPackagingGuardsMatch157()
+    public void WithdrawnAudioExperimentsAreAbsentAndVersionAndPackagingGuardsMatch158()
     {
         string root = FindRepositoryRoot();
         string sourceRoot = Path.Combine(root, "src", "VoicePipe");
@@ -80,9 +80,9 @@ public sealed class FormalReleaseBaselineTests
         string? version = projectXml.Descendants("Version").FirstOrDefault()?.Value;
         string? asmVersion = projectXml.Descendants("AssemblyVersion").FirstOrDefault()?.Value;
         string? fileVersion = projectXml.Descendants("FileVersion").FirstOrDefault()?.Value;
-        Assert.Equal("1.2.57", version);
-        Assert.Equal("1.2.57.0", asmVersion);
-        Assert.Equal("1.2.57.0", fileVersion);
+        Assert.Equal("1.2.58", version);
+        Assert.Equal("1.2.58.0", asmVersion);
+        Assert.Equal("1.2.58.0", fileVersion);
 
         string[] requiredNativeAssets =
         {
@@ -114,7 +114,7 @@ public sealed class FormalReleaseBaselineTests
             .ToArray();
         string activeIss = string.Join("\n", activeIssLines);
 
-        Assert.Contains("#define AppVersion   \"1.2.57\"", activeIss, StringComparison.Ordinal);
+        Assert.Contains("#define AppVersion   \"1.2.58\"", activeIss, StringComparison.Ordinal);
         Assert.Contains("Excludes: \"logs\\*,rnnoise.dll\"", activeIss, StringComparison.Ordinal);
         Assert.DoesNotContain("Excludes: \"logs\\*;rnnoise.dll\"", activeIss, StringComparison.Ordinal);
         Assert.DoesNotContain("PrivilegesRequiredOverridesAllowed", activeIss, StringComparison.Ordinal);

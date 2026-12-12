@@ -93,6 +93,9 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     /// <summary>清空 App 缓冲（例如切到纯麦克风直通时立即截断旧 App 队列残留）。</summary>
     internal void ClearAppBuffer() => _appBuffer.Clear();
 
+    /// <summary>清零最近一次混音输出峰值，避免完全停机后 UI 电平条残留最后一帧。</summary>
+    internal void ClearOutputPeak() => _lastMicOutputPeak = 0f;
+
     private volatile bool _appRouteActive = true;
 
     /// <summary>设置 App 混音路由开关；停用时同时清空 App 与监听缓冲，并在 Read() 交付前屏蔽已在途取出的旧 App 分量。</summary>
@@ -244,17 +247,21 @@ public class AudioMixEngine : IWaveProvider, IDisposable
     private const float GainExponent = 1.7f;
     internal const float MaxMicGain = 3.0f;
 
-    private float _appGain = 0.70f;
+    private float _appGain = 0.30f;
     private float _micGain = 1.0f;
-    private volatile float _appGainAmp = MathF.Pow(0.70f, GainExponent);
+    private volatile float _appGainAmp = MathF.Pow(0.30f, GainExponent);
     private volatile float _micGainAmp = 1.0f;
+    private volatile float _lastMicOutputPeak;
+
+    /// <summary>最近一次混音块中，经过 MicGain 放大与 SoftLimit 后的麦克风输出峰值（0~1）。</summary>
+    public float LastMicOutputPeak => _lastMicOutputPeak;
 
     public float AppGain
     {
         get => _appGain;
         set
         {
-            float clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, 2f) : 0.70f;
+            float clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, 2f) : 0.30f;
             _appGain = clamped;
             _appGainAmp = MathF.Pow(clamped, GainExponent);
         }
@@ -443,29 +450,46 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         bool appStillValid = _appRouteActive && _appBuffer.Epoch == appEpoch;
         bool micStillValid = _micBuffer.Epoch == micEpoch;
 
+        float micPeakBlock = 0f;
         unsafe
         {
             fixed (byte* ptr = &buffer[offset])
             {
                 float* fptr = (float*)ptr;
-                for (int i = 0; i < samplesNeeded; i++)
+                for (int i = 0; i < samplesNeeded; i += 2)
                 {
-                    float appRaw = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
-                    float micRaw = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
-                    float appComp = appRaw * appGain;
-                    float micComp = _micMuted ? 0f : micRaw * micGain;
+                    float appRawL = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
+                    float appRawR = appStillValid && float.IsFinite(appBuf[i + 1]) ? appBuf[i + 1] : 0f;
+                    float micRawL = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
+                    float micRawR = micStillValid && float.IsFinite(micBuf[i + 1]) ? micBuf[i + 1] : 0f;
 
-                    float mixed = SoftLimit(appComp + micComp);
-                    fptr[i] = mixed;
+                    float appCompL = appRawL * appGain;
+                    float appCompR = appRawR * appGain;
+                    float micCompL = _micMuted ? 0f : micRawL * micGain;
+                    float micCompR = _micMuted ? 0f : micRawR * micGain;
 
-                    WaveformAnalyzer.InlineSample(mixed);
-                    SpectrumAnalyzer.InlineSample(mixed);
+                    float micOutPk = MathF.Max(MathF.Abs(SoftLimit(micCompL)), MathF.Abs(SoftLimit(micCompR)));
+                    if (micOutPk > micPeakBlock) micPeakBlock = micOutPk;
+
+                    float mixedL = SoftLimit(appCompL + micCompL);
+                    float mixedR = SoftLimit(appCompR + micCompR);
+                    fptr[i] = mixedL;
+                    fptr[i + 1] = mixedR;
+
+                    // 每立体声帧（48 kHz）推入一次单声道最终混音输出，确保波形滚动速度与频谱频率轴严格对应 48 kHz。
+                    float mixedMono = (mixedL + mixedR) * 0.5f;
+                    WaveformAnalyzer.InlineSample(mixedMono);
+                    SpectrumAnalyzer.InlineSample(mixedMono);
 
                     if (monBuf != null)
-                        monBuf[i] = SoftLimit(((monApp ? appComp : 0f) + (monMic ? micComp : 0f)) * monGain);
+                    {
+                        monBuf[i] = SoftLimit(((monApp ? appCompL : 0f) + (monMic ? micCompL : 0f)) * monGain);
+                        monBuf[i + 1] = SoftLimit(((monApp ? appCompR : 0f) + (monMic ? micCompR : 0f)) * monGain);
+                    }
                 }
             }
         }
+        _lastMicOutputPeak = micPeakBlock;
         if (alignedBytes < count)
             Array.Clear(buffer, offset + alignedBytes, count - alignedBytes);
 
@@ -515,21 +539,37 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         bool appStillValid = _appRouteActive && _appBuffer.Epoch == appEpoch;
         bool micStillValid = _micBuffer.Epoch == micEpoch;
 
-        for (int i = 0; i < samplesNeeded; i++)
+        float micPeakBlock = 0f;
+        int evenSamples = samplesNeeded & ~1;
+        for (int i = 0; i < evenSamples; i += 2)
         {
-            float appRaw = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
-            float micRaw = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
-            float appComp = appRaw * appGain;
-            float micComp = _micMuted ? 0f : micRaw * micGain;
+            float appRawL = appStillValid && float.IsFinite(appBuf[i]) ? appBuf[i] : 0f;
+            float appRawR = appStillValid && float.IsFinite(appBuf[i + 1]) ? appBuf[i + 1] : 0f;
+            float micRawL = micStillValid && float.IsFinite(micBuf[i]) ? micBuf[i] : 0f;
+            float micRawR = micStillValid && float.IsFinite(micBuf[i + 1]) ? micBuf[i + 1] : 0f;
+            float appCompL = appRawL * appGain;
+            float appCompR = appRawR * appGain;
+            float micCompL = _micMuted ? 0f : micRawL * micGain;
+            float micCompR = _micMuted ? 0f : micRawR * micGain;
 
-            float mixed = SoftLimit(appComp + micComp);
-            WaveformAnalyzer.InlineSample(mixed);
-            SpectrumAnalyzer.InlineSample(mixed);
+            float micOutPk = MathF.Max(MathF.Abs(SoftLimit(micCompL)), MathF.Abs(SoftLimit(micCompR)));
+            if (micOutPk > micPeakBlock) micPeakBlock = micOutPk;
+
+            float mixedL = SoftLimit(appCompL + micCompL);
+            float mixedR = SoftLimit(appCompR + micCompR);
+            float mixedMono = (mixedL + mixedR) * 0.5f;
+            WaveformAnalyzer.InlineSample(mixedMono);
+            SpectrumAnalyzer.InlineSample(mixedMono);
 
             outBuf[i] = monitorOn
-                ? SoftLimit(((monApp ? appComp : 0f) + (monMic ? micComp : 0f)) * monGain)
+                ? SoftLimit(((monApp ? appCompL : 0f) + (monMic ? micCompL : 0f)) * monGain)
+                : 0f;
+            outBuf[i + 1] = monitorOn
+                ? SoftLimit(((monApp ? appCompR : 0f) + (monMic ? micCompR : 0f)) * monGain)
                 : 0f;
         }
+        if (evenSamples < samplesNeeded) outBuf[evenSamples] = 0f;
+        _lastMicOutputPeak = micPeakBlock;
     }
 
     private const float LimiterThreshold = 0.85f;
@@ -620,6 +660,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         Volatile.Write(ref _micDriftStreak, 0);
         _lastMicOutL = _lastMicOutR = 0f;
         _lastMonitorOutL = _lastMonitorOutR = 0f;
+        _lastMicOutputPeak = 0f;
         _micProcessor.Reset();
     }
 
@@ -645,6 +686,7 @@ public class AudioMixEngine : IWaveProvider, IDisposable
         Volatile.Write(ref _micDriftStreak, 0);
         _lastMicOutL = _lastMicOutR = 0f;
         _lastMonitorOutL = _lastMonitorOutR = 0f;
+        _lastMicOutputPeak = 0f;
         _micProcessor.Reset();
     }
 

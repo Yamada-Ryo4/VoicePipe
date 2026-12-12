@@ -1,22 +1,29 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media.Animation;
 
 namespace VoicePipe.UI;
 
 /// <summary>
-/// 自定义 Slider：点击轨道任意位置后滑块立即跳过去，
-/// 并且无需松开鼠标即可直接开始拖动（click-to-jump + immediate drag）。
-/// 同时支持触摸拖动（Stylus 事件），触屏设备上手指可拖动滑块。
+/// 自定义滑块（方案 2-A 无外凸圆角槽 + 过阻尼吸附手感）：
+/// - 点击轨道任意位置：120ms 过阻尼平滑滑至目标值，按下移动即刻无缝接管拖拽；
+/// - 拖动经过 100%（1.0，当范围跨越 1.0 时）提供轻微磁吸停靠（±2.5%），方便精准回到原声基准；
+/// - 完整支持触屏 Stylus 拖拽。
 /// </summary>
 public class SmoothSlider : Slider
 {
+    private const double DetentTarget = 1.0;
+    private const double DetentHalfWindow = 0.025;
+    private const double ThumbVisualWidth = 16.0;
+
     private bool _isDragging;
     private bool _isStylusDragging;
+    private Point _mouseDownPos;
+    private bool _movedSinceDown;
 
     static SmoothSlider()
     {
-        // 让 SmoothSlider 继承 Slider 的隐式样式（包括自定义模板）
         DefaultStyleKeyProperty.OverrideMetadata(
             typeof(SmoothSlider),
             new FrameworkPropertyMetadata(typeof(Slider)));
@@ -24,15 +31,19 @@ public class SmoothSlider : Slider
 
     protected override void OnPreviewMouseLeftButtonDown(MouseButtonEventArgs e)
     {
-        // 如果点击的是 Thumb 本身，走默认拖拽逻辑
+        CancelValueAnimation();
+
         if (e.OriginalSource is FrameworkElement fe && IsPartOfThumb(fe))
         {
             base.OnPreviewMouseLeftButtonDown(e);
             return;
         }
 
-        // 点击轨道：跳到点击位置 + 立即开始拖拽
-        JumpToMousePosition(e);
+        _mouseDownPos = e.GetPosition(this);
+        _movedSinceDown = false;
+        double target = ComputeTargetValue(_mouseDownPos.X, applyDetent: true);
+        AnimateOrSetValue(target);
+
         CaptureMouse();
         _isDragging = true;
         e.Handled = true;
@@ -42,7 +53,16 @@ public class SmoothSlider : Slider
     {
         if (_isDragging && e.LeftButton == MouseButtonState.Pressed)
         {
-            JumpToMousePosition(e);
+            Point pos = e.GetPosition(this);
+            if (!_movedSinceDown && Math.Abs(pos.X - _mouseDownPos.X) >= 3.0)
+            {
+                _movedSinceDown = true;
+                CancelValueAnimation();
+            }
+            if (_movedSinceDown)
+            {
+                Value = ComputeTargetValue(pos.X, applyDetent: true);
+            }
             e.Handled = true;
         }
         else
@@ -65,15 +85,27 @@ public class SmoothSlider : Slider
         }
     }
 
-    // ── 触摸支持：Stylus 事件（触屏手指拖动滑块）──
+    protected override void OnValueChanged(double oldValue, double newValue)
+    {
+        // Thumb 原生拖拽经过 100% 基准时同样应用轻微磁吸
+        if (IsMouseCaptureWithin && !_isDragging && !_isStylusDragging && HasCenterDetent())
+        {
+            if (Math.Abs(newValue - DetentTarget) <= DetentHalfWindow && Math.Abs(newValue - DetentTarget) > 1e-6)
+            {
+                Value = DetentTarget;
+                return;
+            }
+        }
+        base.OnValueChanged(oldValue, newValue);
+    }
+
+    // ── 触摸支持：Stylus 事件 ──
 
     protected override void OnPreviewStylusDown(StylusDownEventArgs e)
     {
-        // 触摸按下：跳到触摸位置 + 开始触摸拖拽
+        CancelValueAnimation();
         var pos = e.GetPosition(this);
-        double ratio = pos.X / ActualWidth;
-        ratio = Math.Max(0, Math.Min(1, ratio));
-        Value = Minimum + (Maximum - Minimum) * ratio;
+        Value = ComputeTargetValue(pos.X, applyDetent: true);
 
         CaptureStylus();
         _isStylusDragging = true;
@@ -85,9 +117,7 @@ public class SmoothSlider : Slider
         if (_isStylusDragging)
         {
             var pos = e.GetPosition(this);
-            double ratio = pos.X / ActualWidth;
-            ratio = Math.Max(0, Math.Min(1, ratio));
-            Value = Minimum + (Maximum - Minimum) * ratio;
+            Value = ComputeTargetValue(pos.X, applyDetent: true);
             e.Handled = true;
         }
         else
@@ -110,12 +140,42 @@ public class SmoothSlider : Slider
         }
     }
 
-    private void JumpToMousePosition(MouseEventArgs e)
+    private bool HasCenterDetent() => Minimum < DetentTarget && Maximum > DetentTarget;
+
+    private double ComputeTargetValue(double pointerX, bool applyDetent)
     {
-        Point pos = e.GetPosition(this);
-        double ratio = pos.X / ActualWidth;
-        ratio = Math.Max(0, Math.Min(1, ratio));
-        Value = Minimum + (Maximum - Minimum) * ratio;
+        double usableWidth = Math.Max(1.0, ActualWidth - ThumbVisualWidth);
+        double ratio = (pointerX - ThumbVisualWidth * 0.5) / usableWidth;
+        ratio = Math.Clamp(ratio, 0.0, 1.0);
+        double val = Minimum + (Maximum - Minimum) * ratio;
+
+        if (applyDetent && HasCenterDetent() && Math.Abs(val - DetentTarget) <= DetentHalfWindow)
+            val = DetentTarget;
+
+        return val;
+    }
+
+    private void AnimateOrSetValue(double target)
+    {
+        double from = Value;
+        // 业务状态立即落定目标值（不等待动画播完），同时以过阻尼动画做视觉丝滑插值
+        Value = target;
+        if (!MotionHelper.AnimationsEnabled || Math.Abs(from - target) < 0.005)
+            return;
+
+        var anim = new DoubleAnimation(from, target, new Duration(TimeSpan.FromMilliseconds(160)))
+        {
+            EasingFunction = MotionHelper.CreateSnapEase(),
+            FillBehavior = FillBehavior.Stop
+        };
+        BeginAnimation(ValueProperty, anim);
+    }
+
+    private void CancelValueAnimation()
+    {
+        double current = Value;
+        BeginAnimation(ValueProperty, null);
+        Value = current;
     }
 
     private static bool IsPartOfThumb(DependencyObject obj)
